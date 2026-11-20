@@ -171,7 +171,12 @@ class CloudreveV4UploaderTest {
         val first = server.takeRequest()
         assert(first.body.readUtf8().contains("/被删目录/a.mp4"))
         val retry = server.takeRequest() // 建目录
-        assertEquals("/api/v4/directory", retry.path)
+        // UX-PATCH-02：端点=POST /api/v4/file/create；body 携带 uri+type:"folder"
+        assertEquals("POST", retry.method)
+        assertEquals("/api/v4/file/create", retry.path)
+        val dirBody = retry.body.readUtf8()
+        assert(dirBody.contains("\"uri\"") && dirBody.contains("/被删目录"))
+        assert(dirBody.contains("\"type\"") && dirBody.contains("folder"))
         val second = server.takeRequest()
         assert(second.body.readUtf8().contains("/被删目录/a.mp4"))
     }
@@ -333,26 +338,88 @@ class CloudreveV4UploaderTest {
     }
 
     @Test
-    fun `目标目录404时回退根目录`() = runTest {
+    fun `目标目录重试仍404时不再回退根目录_原错误抛出`() = runTest {
+        // UX-PATCH-02：移除根目录兜底——设备授权/已选证据落点失败必须原目标
+        // 抛错（进入持久队列重试），不能静默把文件上传到根目录（错误位置=丢失语义）。
         val data = ByteArray(4) { it.toByte() }
         server.enqueue(MockResponse().setResponseCode(404)) // ① 带目录建会话失败
         server.enqueue(ok("""{"code":0,"data":{}}"""))      // ② 建目录响应
         server.enqueue(MockResponse().setResponseCode(404)) // ③ 带目录重试仍失败
-        server.enqueue(ok("""{"code":0,"data":{"session_id":"s3","chunk_size":4,"upload_urls":[],"credential":"c","storage_policy":{"policy_type":"local"}}}""")) // ④ 回退根目录成功
-        server.enqueue(ok("""{"code":0,"data":{"file":{"id":"f1"}}}""")) // ⑤ 分片响应
         server.start()
 
-        val fileId = uploader().upload(
-            "a.mp4", "video/mp4", 4L, null, "cid-3", "/不存在目录",
-            sourceOf(data),
-        )
-        assertEquals("f1", fileId)
+        var thrown: Throwable? = null
+        try {
+            uploader().upload(
+                "a.mp4", "video/mp4", 4L, null, "cid-3", "/不存在目录",
+                sourceOf(data),
+            )
+        } catch (e: Throwable) {
+            thrown = e
+        }
+        assert(thrown != null) { "二次 404 必须抛出，不得回退根目录" }
         val first = server.takeRequest()
-        assert(first.body.readUtf8().contains("\"uri\":\"/不存在目录/a.mp4\""))
+        assert(first.body.readUtf8().contains("/不存在目录/a.mp4"))
         server.takeRequest() // 建目录请求
         val retry = server.takeRequest()
-        assert(retry.body.readUtf8().contains("\"uri\":\"/不存在目录/a.mp4\""))
-        val fallback = server.takeRequest()
-        assert(fallback.body.readUtf8().contains("\"uri\":\"/a.mp4\""))
+        assert(retry.body.readUtf8().contains("/不存在目录/a.mp4"))
+        // ④ 不存在根目录建会话请求（队列保留原件，等待重试）
+        assertEquals(null, server.takeRequest(200, java.util.concurrent.TimeUnit.MILLISECONDS))
+    }
+
+    // UX-PATCH-02 负例：HTTP 200 + body.code=403/429（权限不足/限流）——
+    // 目录补救失败必须传播原业务错误，不得吞掉后继续建会话（40004 例外）。
+    // 两场景拆独立 @Test（MockWebServer 单实例只能 start 一次）。
+    private suspend fun assertRemediationBusinessErrorPropagates(biz: Int) {
+        val data = ByteArray(4) { it.toByte() }
+        server.enqueue(MockResponse().setResponseCode(404)) // ① 带目录建会话失败
+        server.enqueue(ok("""{"code":$biz,"msg":"denied or throttled"}""")) // ② 补救目录被拒
+        server.start()
+        var thrown: Throwable? = null
+        try {
+            uploader().upload(
+                "a.mp4", "video/mp4", 4L, null, "cid-deny-$biz", "/受限目录",
+                sourceOf(data),
+            )
+        } catch (e: Throwable) {
+            thrown = e
+        }
+        assert(thrown != null) { "补救业务码 $biz 必须传播" }
+        assert(thrown!!::class.simpleName == "UploadException") { "应保留 UploadException 供队列分级重试" }
+        val first = server.takeRequest()
+        assert(first.body.readUtf8().contains("/受限目录/a.mp4"))
+        val dirReq = server.takeRequest()
+        assertEquals("/api/v4/file/create", dirReq.path)
+        // ③ 不发后续建会话（错误传播，队列保留）
+        assertEquals(null, server.takeRequest(200, java.util.concurrent.TimeUnit.MILLISECONDS))
+    }
+
+    @Test
+    fun `补救目录返回业务403时错误传播且不发后续建会话`() = runTest {
+        assertRemediationBusinessErrorPropagates(403)
+    }
+
+    @Test
+    fun `补救目录返回业务429时错误传播且不发后续建会话`() = runTest {
+        assertRemediationBusinessErrorPropagates(429)
+    }
+
+    @Test
+    fun `补救目录返回40004_对象已存在时按原目标重试`() = runTest {
+        val data = ByteArray(4) { it.toByte() }
+        server.enqueue(MockResponse().setResponseCode(404)) // ① 带目录建会话失败
+        server.enqueue(ok("""{"code":40004,"msg":"object existed"}""")) // ② 目录已存在（并发创建）
+        server.enqueue(ok("""{"code":0,"data":{"session_id":"s-40004","chunk_size":4,"storage_policy":{"policy_type":"local"}}}"""))
+        server.enqueue(ok("""{"code":0,"data":{"file":{"id":"f-40004"}}}"""))
+        server.start()
+        val fileId = uploader().upload(
+            "a.mp4", "video/mp4", 4L, null, "cid-40004", "/并发目录",
+            sourceOf(data),
+        )
+        assertEquals("f-40004", fileId)
+        server.takeRequest() // 建会话
+        val dirReq = server.takeRequest()
+        assertEquals("/api/v4/file/create", dirReq.path)
+        val second = server.takeRequest()
+        assert(second.body.readUtf8().contains("/并发目录/a.mp4"))
     }
 }

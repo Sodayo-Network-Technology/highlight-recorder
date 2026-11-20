@@ -131,15 +131,21 @@ class CloudreveV4Uploader(
             createSession(folder, fileName, sizeBytes, mimeType, sha256, clientUploadId, policyId, lastModifiedMs)
         } catch (e: UploadException) {
             if (isNotFound(e)) {
-                runCatching { createDirectory(folder) }
+                // UX-PATCH-02（GPT-6 #7038116287）：只有 ObjectExisted(40004，
+                // 目录可能由另一个合法请求先创建) 能按原目标继续重试；
+                // 其他错误（权限/网络/限流）必须传播，不能吞掉。
+                try {
+                    createDirectory(folder)
+                } catch (createError: UploadException) {
+                    if (createError.businessCode != 40004) throw createError
+                }
                 try {
                     createSession(folder, fileName, sizeBytes, mimeType, sha256, clientUploadId, policyId, lastModifiedMs)
                 } catch (e2: UploadException) {
-                    if (isNotFound(e2) && folder.isNotEmpty()) {
-                        createSession("", fileName, sizeBytes, mimeType, sha256, clientUploadId, policyId, lastModifiedMs)
-                    } else {
-                        throw e2
-                    }
+                    // UX-PATCH-02：移除「回退根目录」兜底——Sodayo 设备授权/
+                    // 已选证据落点必须禁止无提示跳至根目录（上传到错误位置=
+                    // 文件丢失语义），只能原目标失败并进入持久队列重试。
+                    throw e2
                 }
             } else {
                 throw e
@@ -266,12 +272,17 @@ class CloudreveV4Uploader(
     }
 
     private suspend fun createDirectory(folder: String) {
-        val body = """{"uri":${jsonString(folder)}}"""
+        // UX-PATCH-02（GPT-6 #7038116287）：服务端 /file/create 的 Type 必填且
+        // 仅 file|folder（service/explorer/file.go）——body 必须携带 type；
+        // 响应 envelope 经 envelopeData 校验（业务码非 0 抛 UploadException，
+        // 不再静默吞掉目录创建失败）。
+        val body = """{"uri":${jsonString(folder)},"type":"folder"}"""
         val request = Request.Builder()
             .url(url(CloudreveEndpoints.CREATE_DIRECTORY))
             .post(body.toRequestBody(JSON_MEDIA_TYPE))
             .build()
-        send(request, Phase.CREATE)
+        val (_, text) = send(request, Phase.CREATE)
+        envelopeData(text, Phase.CREATE)
     }
 
     // ---- 请求执行与响应解析 ----
