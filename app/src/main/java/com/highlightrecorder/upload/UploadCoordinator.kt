@@ -29,9 +29,16 @@ object UploadCoordinator {
                 val deps = Deps.get(app)
                 val settings = deps.settingsRepo.snapshot()
                 if (!settings.enabled) return@launch
-                val paired = deps.tokenStore.isPaired()
-                if (!settings.serverUrlValid || (!paired && settings.token.isBlank())) {
-                    FileLogger.log(TAG, "上传已启用但服务器未配置/未配对,跳过自动上传")
+                // PATCH-APK-03：异步哈希/入库前先取一次不可变配对快照；
+                // 任务目标与 upload_id 的 deviceId 都来自同一快照。
+                val binding = deps.tokenStore.uploadSnapshot()
+                val paired = binding != null
+                // 开发静态令牌回退：仅 DEBUG + 未配对（release 不放行）
+                val staticFallback = !paired && com.highlightrecorder.BuildConfig.DEBUG &&
+                    settings.token.isNotBlank()
+                val trusted = paired || (staticFallback && settings.serverUrlValid)
+                if (paired && !settings.serverUrlValid) {
+                    FileLogger.log(TAG, "配对绑定的服务器地址无效,跳过自动上传")
                     return@launch
                 }
                 val name = displayName(app, clipUri)
@@ -46,7 +53,9 @@ object UploadCoordinator {
                     app.contentResolver, clipUri, sizeBytes,
                 )
                 val sha256 = runCatching { sha256Of(source, sizeBytes) }.getOrNull()
-                val uploadId = if (sha256 != null) {
+                val uploadId = if (sha256 != null && binding != null) {
+                    UploadIds.stableUploadId(binding.deviceId, sha256, now)
+                } else if (sha256 != null) {
                     UploadIds.stableUploadId(deps.tokenStore.deviceId(), sha256, now)
                 } else {
                     UUID.randomUUID().toString() // 哈希失败兜底:随机 id,Worker 内补算 sha256
@@ -63,12 +72,24 @@ object UploadCoordinator {
                     sha256 = sha256,
                     recordedAt = now,
                     durationMs = durationMs,
+                    // PATCH-APK-03：保存入队时刻的目标快照（legacy/静态回退=null）
+                    targetBase = binding?.target?.base,
+                    targetId = binding?.target?.id,
+                    targetLabel = binding?.target?.label,
+                    state = if (trusted) UploadTaskEntity.STATE_QUEUED else UploadTaskEntity.STATE_UNRESOLVED,
+                    lastError = if (trusted) null else
+                        "上传目标未验证（未配对或旧配对缺少服务端目标身份）；原片已保存，请重新配对后在队列逐项确认",
                     createdAt = now,
                     updatedAt = now,
                 )
                 deps.repo.insert(entity) // 1. 先入库(事务事实来源)
-                UploadScheduler.enqueue(app, entity.clientUploadId, settings.wifiOnly) // 2. 后入队
-                FileLogger.log(TAG, "已排队上传: ${entity.fileName}")
+                if (trusted) {
+                    UploadScheduler.enqueue(app, entity.clientUploadId, settings.wifiOnly) // 2. 后入队
+                    FileLogger.log(TAG, "已排队上传: ${entity.fileName}")
+                } else {
+                    // 无可信目标：任务以 UNRESOLVED 可见保留，绝不自动调度
+                    FileLogger.log(TAG, "无可信上传目标,已保存为待确认任务: ${entity.fileName}")
+                }
             }.onFailure { FileLogger.log(TAG, "onClipSaved failed", it) }
         }
     }

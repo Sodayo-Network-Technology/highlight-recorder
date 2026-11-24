@@ -14,8 +14,9 @@ android {
         applicationId = "com.highlightrecorder"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.2.4"
+        // PATCH-APK-03：目标快照 + Room v2（升级路径 code 递增）
+        versionCode = 12
+        versionName = "1.2.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

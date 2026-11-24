@@ -18,6 +18,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -25,11 +26,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.highlightrecorder.upload.UploadSettings
+import com.highlightrecorder.upload.UploadTarget
 import com.highlightrecorder.upload.queueStateSubtitle
+import com.highlightrecorder.upload.savedTarget
 import com.highlightrecorder.upload.db.UploadTaskEntity
 
 /** 上传队列:任务状态一览(管理层可一眼看出谁没传),支持手动重试与清除记录。 */
@@ -38,6 +42,16 @@ fun UploadScreen(viewModel: UploadViewModel, onBack: () -> Unit) {
     val tasks by viewModel.tasks.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val pair by viewModel.pairState.collectAsState()
+    val retargetNotice by viewModel.retargetNotice.collectAsState()
+    val currentTarget = viewModel.currentTarget()
+    val context = LocalContext.current
+    // PATCH-APK-03：改投结果提示（成功/冲突/无目标）
+    LaunchedEffect(retargetNotice) {
+        retargetNotice?.let {
+            android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_SHORT).show()
+            viewModel.clearRetargetNotice()
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -77,7 +91,13 @@ fun UploadScreen(viewModel: UploadViewModel, onBack: () -> Unit) {
         }
 
         items(tasks, key = { it.clientUploadId }) { task ->
-            TaskCard(task, onRetry = { viewModel.retry(task.clientUploadId) }, onRemove = { viewModel.remove(task.clientUploadId) })
+            TaskCard(
+                task,
+                currentTarget = currentTarget,
+                onRetry = { viewModel.retry(task.clientUploadId) },
+                onRetarget = { viewModel.retarget(task.clientUploadId) },
+                onRemove = { viewModel.remove(task.clientUploadId) },
+            )
         }
 
         item {
@@ -90,8 +110,21 @@ fun UploadScreen(viewModel: UploadViewModel, onBack: () -> Unit) {
 }
 
 @Composable
-private fun TaskCard(task: UploadTaskEntity, onRetry: () -> Unit, onRemove: () -> Unit) {
+private fun TaskCard(
+    task: UploadTaskEntity,
+    currentTarget: UploadTarget?,
+    onRetry: () -> Unit,
+    onRetarget: () -> Unit,
+    onRemove: () -> Unit,
+) {
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
+    var confirmRetarget by rememberSaveable { mutableStateOf(false) }
+    val saved = task.savedTarget()
+    // 目标未验证/已变化且不在上传中/已完成 → 提供逐项确认改投
+    val needsRetarget = task.state != UploadTaskEntity.STATE_DONE &&
+        task.state != UploadTaskEntity.STATE_UPLOADING &&
+        currentTarget != null &&
+        (saved == null || !saved.matches(currentTarget))
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier
@@ -167,9 +200,40 @@ private fun TaskCard(task: UploadTaskEntity, onRetry: () -> Unit, onRemove: () -
                 ) {
                     TextButton(onClick = onRetry) { Text("重试") }
                 }
+                if (needsRetarget) {
+                    TextButton(onClick = { confirmRetarget = true }) { Text("确认改投") }
+                }
                 TextButton(onClick = { confirmRemove = true }) { Text("清除记录") }
             }
         }
+    }
+
+    if (confirmRetarget && currentTarget != null) {
+        // 逐项确认：显示「原目标 → 新目标」；旧目标不可识别时明示未知。
+        AlertDialog(
+            onDismissRequest = { confirmRetarget = false },
+            title = { Text("确认改投上传目标?") },
+            text = {
+                Text(
+                    buildString {
+                        append("原目标：")
+                        append(saved?.label ?: saved?.let { "目标 " + it.id.take(12) + "…" } ?: "未知（未验证目标）")
+                        append("\n新目标：")
+                        append(currentTarget.label ?: ("目标 " + currentTarget.id.take(12) + "…"))
+                        append("\n\n仅该项会重新入队；其他任务保持不变。")
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRetarget = false
+                    onRetarget()
+                }) { Text("确认改投") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRetarget = false }) { Text("取消") }
+            },
+        )
     }
 
     if (confirmRemove) {

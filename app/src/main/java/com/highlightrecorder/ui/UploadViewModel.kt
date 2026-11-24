@@ -65,7 +65,16 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
                     ?: throw com.highlightrecorder.upload.auth.PairingException("请先填写有效的服务器地址(https 公网)")
                 val client = DevicePairingClient(base)
                 val result = client.exchange(code, name)
-                deps.tokenStore.save(result.token, result.deviceId, result.ingestUri, result.expiresAtMs)
+                // PATCH-APK-03：token 与「本次已验证的 base + 目标身份」同批落盘
+                deps.tokenStore.save(
+                    token = result.token,
+                    deviceId = result.deviceId,
+                    ingestUri = result.ingestUri,
+                    expiresAtMs = result.expiresAtMs,
+                    pairBase = base.toString(),
+                    ingestTargetId = result.ingestTargetId,
+                    ingestTargetLabel = result.ingestTargetLabel,
+                )
                 refreshPairState()
                 // 配对成功立即恢复认证暂停/排队任务,不等下次 App 启动的 reconcile
                 // (兑现队列文案"重新配对成功后会自动继续上传")
@@ -92,6 +101,37 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
             // 否则已排队任务一直沿用旧约束(如切"仅 Wi-Fi"后仍走流量/反之傻等 Wi-Fi)
             if (old.wifiOnly != next.wifiOnly) {
                 UploadCoordinator.onWifiOnlyChanged(getApplication(), next.wifiOnly)
+            }
+        }
+    }
+
+    /** 当前配对的可信目标（未配对/旧配对缺身份 = null）。UI 用于展示改投目标。 */
+    fun currentTarget(): com.highlightrecorder.upload.UploadTarget? =
+        deps.tokenStore.uploadSnapshot()?.target
+
+    /** 改投提示（单项确认结果；null=无）。 */
+    private val _retargetNotice = MutableStateFlow<String?>(null)
+    val retargetNotice: StateFlow<String?> = _retargetNotice
+
+    fun clearRetargetNotice() { _retargetNotice.value = null }
+
+    /**
+     * PATCH-APK-03：单项确认改投到当前已验证绑定（事务/CAS：上传中/已完成拒绝）。
+     * 任务目标变化不再自动续传——必须由用户逐项确认。
+     */
+    fun retarget(id: String) {
+        viewModelScope.launch {
+            val binding = deps.tokenStore.uploadSnapshot()
+            if (binding == null) {
+                _retargetNotice.value = "当前配对无可信目标身份，请先重新配对"
+                return@launch
+            }
+            val ok = deps.repo.retarget(id, binding.target)
+            if (ok) {
+                UploadScheduler.enqueue(getApplication(), id, deps.settingsRepo.snapshot().wifiOnly)
+                _retargetNotice.value = "已按当前目标重新入队"
+            } else {
+                _retargetNotice.value = "该项正在上传或已完成，未改投（队列保持不变）"
             }
         }
     }

@@ -61,6 +61,16 @@ class UploadTaskRepository(private val dao: UploadTaskDao) {
 
     suspend fun resetForRetry(id: String) = dao.resetForRetry(id)
 
+    /**
+     * PATCH-APK-03：把单项任务的目标快照原子改到当前已验证绑定。
+     * 返回 false = 状态冲突（上传中/已完成）或目标非法（调用方提示，不改队列）。
+     */
+    suspend fun retarget(id: String, target: UploadTarget): Boolean {
+        if (!target.valid()) return false
+        val rows = dao.retarget(id, target.base, target.id, target.label, System.currentTimeMillis())
+        return rows == 1
+    }
+
     /** 同名异物换名:更新 upload_id(主键)与上传文件名(契约 §7,≤3 次,由 Worker 判界)。 */
     suspend fun renameIdentity(oldId: String, newId: String, newFileName: String) {
         val current = dao.byId(oldId) ?: return
