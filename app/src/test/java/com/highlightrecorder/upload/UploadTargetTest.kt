@@ -189,4 +189,80 @@ class UploadTargetTest {
         private const val TARGET_A = "v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         private const val TARGET_B = "v1:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
     }
+
+    // PATCH-APK-03b：曾配对（凭据记录存在）不得走静态令牌；已有快照任务也不得
+    @Test
+    fun staticFallbackNeverForCredentialedOrSnapshottedTasks() {
+        val withRecord = decideUploadTarget(
+            binding = null,
+            configuredBase = "https://drive.example.com",
+            saved = null,
+            staticFallbackAllowed = true,
+            credentialRecordPresent = true,
+        )
+        assertTrue(withRecord is TargetGuardDecision.Block)
+        assertTrue((withRecord as TargetGuardDecision.Block).reason.contains("配对凭据存在"))
+
+        val withSnapshot = decideUploadTarget(
+            binding = null,
+            configuredBase = "https://drive.example.com",
+            saved = target(),
+            staticFallbackAllowed = true,
+            credentialRecordPresent = false,
+        )
+        assertTrue(withSnapshot is TargetGuardDecision.Block)
+        assertTrue((withSnapshot as TargetGuardDecision.Block).reason.contains("静态令牌"))
+
+        // 真正未配对且无快照 → 才允许 DEBUG 静态路径
+        assertEquals(
+            TargetGuardDecision.AllowStaticDebug,
+            decideUploadTarget(null, "https://drive.example.com", null, true, false),
+        )
+    }
+
+    // 改投校验：弹窗显示 B、确认时绑定已变 C → 拒绝（不得提交 C）
+    @Test
+    fun retargetRejectsWhenBindingChangedAfterDialog() {
+        val shownB = target(base = "https://b.example.com")
+        val nowC = target(base = "https://c.example.com")
+        assertFalse(
+            canRetarget(
+                taskState = UploadTaskEntity.STATE_UNRESOLVED,
+                expectedOld = null,
+                actualOld = null,
+                confirmedNew = shownB,
+                currentTarget = nowC,
+            ),
+        )
+        // 绑定未变 → 允许
+        assertTrue(
+            canRetarget(UploadTaskEntity.STATE_UNRESOLVED, null, null, shownB, shownB),
+        )
+    }
+
+    // 改投校验：旧目标不一致 / 上传中 / 已完成 一律拒绝
+    @Test
+    fun retargetRejectsStaleOrBusyTasks() {
+        val old = target(id = TARGET_B)
+        assertFalse(canRetarget(UploadTaskEntity.STATE_UNRESOLVED, old, target(), target(), target()))
+        assertFalse(canRetarget(UploadTaskEntity.STATE_UPLOADING, null, null, target(), target()))
+        assertFalse(canRetarget(UploadTaskEntity.STATE_DONE, null, null, target(), target()))
+        // legacy 任务（expectedOld=null, actualOld!=null）也不匹配
+        assertFalse(canRetarget(UploadTaskEntity.STATE_UNRESOLVED, null, target(), target(), target()))
+        // 已匹配任务：expectedOld 必须等价于 actualOld
+        assertTrue(canRetarget(UploadTaskEntity.STATE_RETRY_WAIT, target(), target(), target(), target()))
+    }
+
+    // 旧 WorkRequest 只能驱动 QUEUED/RETRY_WAIT
+    @Test
+    fun runnableStateGating() {
+        assertTrue(isUploadRunnableState(UploadTaskEntity.STATE_QUEUED))
+        assertTrue(isUploadRunnableState(UploadTaskEntity.STATE_RETRY_WAIT))
+        for (s in listOf(
+            UploadTaskEntity.STATE_UPLOADING, UploadTaskEntity.STATE_DONE,
+            UploadTaskEntity.STATE_UNRESOLVED, UploadTaskEntity.STATE_FAILED,
+        )) {
+            assertFalse(s, isUploadRunnableState(s))
+        }
+    }
 }

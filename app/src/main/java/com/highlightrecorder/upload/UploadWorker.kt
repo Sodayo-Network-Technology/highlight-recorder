@@ -33,33 +33,38 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val app = applicationContext
         val deps = Deps.get(app)
         val id = inputData.getString(KEY_TASK_ID) ?: return Result.failure()
-        val settings = deps.settingsRepo.snapshot()
-        if (!settings.enabled) {
-            deps.repo.markRetryWait(id, runAttemptCount + 1, null, "上传未启用,请到设置页开启")
-            return Result.failure()
-        }
-
         return deps.uploadMutex.withLock {
-            // PATCH-APK-03：持锁后重读任务与配对快照——状态/目标都以磁盘最新为准，
-            // 且一次 WorkManager 执行期内只使用同一份不可变 binding（token/base/
-            // target/uri 同批读出），避免分片/弱确认中途换身份。
+            // PATCH-APK-03b：持锁后重读任务/settings/配对快照——DONE 检查先于任何
+            // 状态写（旧 WorkRequest 不得把 DONE 改回 RETRY_WAIT）；settings 也在锁内读，
+            // 与 retarget 同一临界区，避免「读到旧任务再被改投」的覆盖竞态。
             val task = deps.repo.byId(id) ?: return@withLock Result.failure()
             if (task.state == UploadTaskEntity.STATE_DONE) return@withLock Result.success()
+            val settings = deps.settingsRepo.snapshot()
+            if (!settings.enabled) {
+                deps.repo.markRetryWait(id, runAttemptCount + 1, null, "上传未启用,请到设置页开启")
+                return@withLock Result.failure()
+            }
             if (runAttemptCount >= ErrorPolicy.MAX_ATTEMPTS) {
                 deps.repo.markFailed(id, "重试 ${runAttemptCount} 次后放弃,请手动重试")
                 return@withLock Result.failure()
             }
+            // 旧 WorkRequest 只允许驱动 QUEUED/RETRY_WAIT；UNRESOLVED/AUTH_SUSPECT/
+            // FAILED 必须先经用户逐项动作，不得被历史调度静默重跑。
+            if (!isUploadRunnableState(task.state)) {
+                return@withLock Result.failure()
+            }
 
             val binding = deps.tokenStore.uploadSnapshot()
-            val paired = binding != null
-            // 开发静态令牌路径：仅 DEBUG + 未配对 + 令牌非空（release 永不旁路目标守卫）
-            val staticFallback = !paired && com.highlightrecorder.BuildConfig.DEBUG &&
-                settings.token.isNotBlank()
+            val hasCredentialRecord = deps.tokenStore.hasCredentialRecord()
+            // 开发静态令牌路径：仅 DEBUG + 无任何配对记录 + 令牌非空（release 永不旁路）
+            val staticFallback = binding == null && !hasCredentialRecord &&
+                com.highlightrecorder.BuildConfig.DEBUG && settings.token.isNotBlank()
             val decision = decideUploadTarget(
                 binding = binding,
                 configuredBase = settings.serverUrl,
                 saved = task.savedTarget(),
                 staticFallbackAllowed = staticFallback,
+                credentialRecordPresent = hasCredentialRecord,
             )
 
             val base: okhttp3.HttpUrl

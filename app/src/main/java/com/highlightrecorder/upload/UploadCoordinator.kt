@@ -34,8 +34,9 @@ object UploadCoordinator {
                 val binding = deps.tokenStore.uploadSnapshot()
                 val paired = binding != null
                 // 开发静态令牌回退：仅 DEBUG + 未配对（release 不放行）
-                val staticFallback = !paired && com.highlightrecorder.BuildConfig.DEBUG &&
-                    settings.token.isNotBlank()
+                val hasCredentialRecord = deps.tokenStore.hasCredentialRecord()
+                val staticFallback = !paired && !hasCredentialRecord &&
+                    com.highlightrecorder.BuildConfig.DEBUG && settings.token.isNotBlank()
                 val trusted = paired || (staticFallback && settings.serverUrlValid)
                 if (paired && !settings.serverUrlValid) {
                     FileLogger.log(TAG, "配对绑定的服务器地址无效,跳过自动上传")

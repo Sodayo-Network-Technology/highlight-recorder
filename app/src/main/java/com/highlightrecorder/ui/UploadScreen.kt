@@ -22,6 +22,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -95,7 +96,7 @@ fun UploadScreen(viewModel: UploadViewModel, onBack: () -> Unit) {
                 task,
                 currentTarget = currentTarget,
                 onRetry = { viewModel.retry(task.clientUploadId) },
-                onRetarget = { viewModel.retarget(task.clientUploadId) },
+                onRetarget = { old, new -> viewModel.retarget(task.clientUploadId, old, new) },
                 onRemove = { viewModel.remove(task.clientUploadId) },
             )
         }
@@ -114,11 +115,14 @@ private fun TaskCard(
     task: UploadTaskEntity,
     currentTarget: UploadTarget?,
     onRetry: () -> Unit,
-    onRetarget: () -> Unit,
+    onRetarget: (UploadTarget?, UploadTarget) -> Unit,
     onRemove: () -> Unit,
 ) {
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
     var confirmRetarget by rememberSaveable { mutableStateOf(false) }
+    // PATCH-APK-03b：弹窗打开时冻结旧/新目标；确认只提交用户看到的这一份。
+    var frozenOld by remember { mutableStateOf<UploadTarget?>(null) }
+    var frozenNew by remember { mutableStateOf<UploadTarget?>(null) }
     val saved = task.savedTarget()
     // 目标未验证/已变化且不在上传中/已完成 → 提供逐项确认改投
     val needsRetarget = task.state != UploadTaskEntity.STATE_DONE &&
@@ -201,15 +205,20 @@ private fun TaskCard(
                     TextButton(onClick = onRetry) { Text("重试") }
                 }
                 if (needsRetarget) {
-                    TextButton(onClick = { confirmRetarget = true }) { Text("确认改投") }
+                    TextButton(onClick = {
+                        frozenOld = saved
+                        frozenNew = currentTarget
+                        confirmRetarget = true
+                    }) { Text("确认改投") }
                 }
                 TextButton(onClick = { confirmRemove = true }) { Text("清除记录") }
             }
         }
     }
 
-    if (confirmRetarget && currentTarget != null) {
-        // 逐项确认：显示「原目标 → 新目标」；旧目标不可识别时明示未知。
+    val newTarget = frozenNew
+    if (confirmRetarget && newTarget != null) {
+        // PATCH-APK-03b：只用弹窗冻结的旧/新目标；展示含 base（同 label 不同站可区分）。
         AlertDialog(
             onDismissRequest = { confirmRetarget = false },
             title = { Text("确认改投上传目标?") },
@@ -217,9 +226,9 @@ private fun TaskCard(
                 Text(
                     buildString {
                         append("原目标：")
-                        append(saved?.label ?: saved?.let { "目标 " + it.id.take(12) + "…" } ?: "未知（未验证目标）")
+                        append(targetText(frozenOld))
                         append("\n新目标：")
-                        append(currentTarget.label ?: ("目标 " + currentTarget.id.take(12) + "…"))
+                        append(targetText(newTarget))
                         append("\n\n仅该项会重新入队；其他任务保持不变。")
                     },
                 )
@@ -227,7 +236,7 @@ private fun TaskCard(
             confirmButton = {
                 TextButton(onClick = {
                     confirmRetarget = false
-                    onRetarget()
+                    onRetarget(frozenOld, newTarget)
                 }) { Text("确认改投") }
             },
             dismissButton = {
@@ -278,3 +287,10 @@ private const val GB = 1L shl 30
 
 private fun formatTime(epochMs: Long): String =
     java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US).format(java.util.Date(epochMs))
+
+/** 目标展示文案：服务端 label（岗位名+主体）+ base；未知目标明示。 */
+private fun targetText(t: UploadTarget?): String {
+    if (t == null) return "未知（未验证目标）"
+    val name = t.label?.takeIf { it.isNotBlank() } ?: ("目标 " + t.id.take(12) + "…")
+    return name + " @ " + t.base
+}

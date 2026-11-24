@@ -83,6 +83,15 @@ class DeviceTokenStore(context: Context) {
 
     fun isPaired(): Boolean = token() != null
 
+    /**
+     * PATCH-APK-03b：是否存在任何配对凭据记录（含旧 token/解密失败/缺身份字段）。
+     * 用途：区分「从未配对」与「曾配对但快照不可用」——后者禁止开发静态令牌旁路。
+     */
+    fun hasCredentialRecord(): Boolean = synchronized(PAIR_LOCK) {
+        prefs.contains(KEY_TOKEN_CT) || prefs.contains(KEY_DEVICE_ID) ||
+            prefs.contains(KEY_PAIR_BASE) || prefs.contains(KEY_INGEST_TARGET_ID)
+    }
+
     fun deviceId(): Long = prefs.getLong(KEY_DEVICE_ID, -1L)
 
     /** 配对授予的上传目录(如 cloudreve://my/移动端取证),空则回退设置页目录。 */

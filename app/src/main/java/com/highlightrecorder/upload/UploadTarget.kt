@@ -70,13 +70,22 @@ fun decideUploadTarget(
     configuredBase: String,
     saved: UploadTarget?,
     staticFallbackAllowed: Boolean,
+    /** 凭据记录是否存在（含旧 token/解密失败）——存在即视为「曾配对」，禁止静态旁路 */
+    credentialRecordPresent: Boolean = false,
 ): TargetGuardDecision {
     if (binding == null || !binding.usable()) {
-        return if (staticFallbackAllowed) {
-            TargetGuardDecision.AllowStaticDebug
-        } else {
-            TargetGuardDecision.Block("上传目标未验证（未配对或旧配对缺少服务端目标身份）；原件保留，请重新配对后逐项处理")
+        // PATCH-APK-03b：不能用「snapshot==null」证明未配对。旧 token 存在但缺
+        // 身份字段/解密失败也是 null——此时一律阻断，不走开发静态令牌。
+        if (credentialRecordPresent) {
+            return TargetGuardDecision.Block("配对凭据存在但缺少可信目标身份（旧配对或解密失败）；请重新配对，不使用开发静态令牌")
         }
+        if (staticFallbackAllowed && saved == null) {
+            return TargetGuardDecision.AllowStaticDebug
+        }
+        if (staticFallbackAllowed && saved != null) {
+            return TargetGuardDecision.Block("该任务已有目标快照，不得改走开发静态令牌；请重新配对后逐项确认")
+        }
+        return TargetGuardDecision.Block("上传目标未验证（未配对或旧配对缺少服务端目标身份）；原件保留，请重新配对后逐项处理")
     }
     val target = binding.target
     if (configuredBase.trim().trimEnd('/') != target.base.trimEnd('/')) {
@@ -90,3 +99,30 @@ fun decideUploadTarget(
     }
     return TargetGuardDecision.AllowBinding(binding)
 }
+
+/**
+ * PATCH-APK-03b：改投前置校验（纯函数）。UI 把弹窗当时冻结的「旧/新目标」
+ * 传入，VM 在 uploadMutex 内重读任务后调用本函数——绑定已变、任务被其他路径
+ * 改动、正在上传或已完成都必须拒绝，绝不把用户看到的目标替换成更新绑定。
+ */
+fun canRetarget(
+    taskState: String,
+    expectedOld: UploadTarget?,
+    actualOld: UploadTarget?,
+    confirmedNew: UploadTarget,
+    currentTarget: UploadTarget?,
+): Boolean {
+    if (taskState == UploadTaskEntity.STATE_UPLOADING ||
+        taskState == UploadTaskEntity.STATE_DONE
+    ) {
+        return false
+    }
+    val oldMatches = if (expectedOld == null) actualOld == null else expectedOld.matches(actualOld)
+    if (!oldMatches) return false
+    if (!confirmedNew.valid()) return false
+    return confirmedNew.matches(currentTarget)
+}
+
+/** PATCH-APK-03b：旧 WorkRequest 仅允许驱动 QUEUED/RETRY_WAIT（DONE/UNRESOLVED 等不得被静默重跑）。 */
+fun isUploadRunnableState(state: String): Boolean =
+    state == UploadTaskEntity.STATE_QUEUED || state == UploadTaskEntity.STATE_RETRY_WAIT

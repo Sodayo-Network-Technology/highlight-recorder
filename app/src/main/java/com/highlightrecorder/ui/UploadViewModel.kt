@@ -8,6 +8,7 @@ import com.highlightrecorder.upload.Deps
 import com.highlightrecorder.upload.UploadCoordinator
 import com.highlightrecorder.upload.UploadScheduler
 import com.highlightrecorder.upload.UploadSettings
+import com.highlightrecorder.upload.savedTarget
 import com.highlightrecorder.upload.auth.DevicePairingClient
 import com.highlightrecorder.upload.db.UploadTaskEntity
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 
 class UploadViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -116,37 +118,59 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
     fun clearRetargetNotice() { _retargetNotice.value = null }
 
     /**
-     * PATCH-APK-03：单项确认改投到当前已验证绑定（事务/CAS：上传中/已完成拒绝）。
-     * 任务目标变化不再自动续传——必须由用户逐项确认。
+     * PATCH-APK-03b：单项确认改投。UI 把弹窗当时**冻结**的旧/新目标传进来，
+     * 在 uploadMutex 内重读任务与当前绑定后校验：绑定已变、任务被其他路径
+     * 改动、上传中/已完成一律拒绝——绝不把用户看到的目标替换成更新绑定。
      */
-    fun retarget(id: String) {
+    fun retarget(id: String, expectedOld: com.highlightrecorder.upload.UploadTarget?, confirmedNew: com.highlightrecorder.upload.UploadTarget) {
         viewModelScope.launch {
-            val binding = deps.tokenStore.uploadSnapshot()
-            if (binding == null) {
-                _retargetNotice.value = "当前配对无可信目标身份，请先重新配对"
-                return@launch
+            val ok = deps.uploadMutex.withLock {
+                val task = deps.repo.byId(id) ?: return@withLock false
+                val actualOld = task.savedTarget()
+                val cur = deps.tokenStore.uploadSnapshot()?.target
+                if (!com.highlightrecorder.upload.canRetarget(
+                        taskState = task.state,
+                        expectedOld = expectedOld,
+                        actualOld = actualOld,
+                        confirmedNew = confirmedNew,
+                        currentTarget = cur,
+                    )
+                ) {
+                    return@withLock false
+                }
+                deps.repo.retarget(id, confirmedNew)
             }
-            val ok = deps.repo.retarget(id, binding.target)
             if (ok) {
                 UploadScheduler.enqueue(getApplication(), id, deps.settingsRepo.snapshot().wifiOnly)
-                _retargetNotice.value = "已按当前目标重新入队"
+                _retargetNotice.value = "已按确认目标重新入队"
             } else {
-                _retargetNotice.value = "该项正在上传或已完成，未改投（队列保持不变）"
+                _retargetNotice.value = "任务或绑定已变化，未改投；请刷新后重新确认"
             }
         }
     }
 
-    /** 手动重试:重置状态后重新入队(服务端幂等键不变)。 */
+    /** 手动重试:重置状态后重新入队(服务端幂等键不变)。
+     *  PATCH-APK-03b：上传中/已完成不得被重试路径回退。 */
     fun retry(id: String) {
         viewModelScope.launch {
+            val task = deps.repo.byId(id) ?: return@launch
+            if (task.state == UploadTaskEntity.STATE_UPLOADING ||
+                task.state == UploadTaskEntity.STATE_DONE
+            ) {
+                return@launch
+            }
             deps.repo.resetForRetry(id)
             UploadScheduler.enqueue(getApplication(), id, deps.settingsRepo.snapshot().wifiOnly)
         }
     }
 
-    /** 清除任务记录(只删记录,不动本地文件)。 */
+    /** 清除任务记录(只删记录,不动本地文件)。上传中的任务拒绝删除（避免与 worker 竞争）。 */
     fun remove(id: String) {
-        viewModelScope.launch { deps.repo.delete(id) }
+        viewModelScope.launch {
+            val task = deps.repo.byId(id) ?: return@launch
+            if (task.state == UploadTaskEntity.STATE_UPLOADING) return@launch
+            deps.repo.delete(id)
+        }
     }
 
     companion object {
