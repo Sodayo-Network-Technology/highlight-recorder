@@ -42,6 +42,7 @@ import kotlin.math.roundToInt
 fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, onBack: () -> Unit) {
     val settings by viewModel.settings.collectAsState()
     val upload by uploadViewModel.settings.collectAsState()
+    val uploadError by uploadViewModel.settingsError.collectAsState()
     val pair by uploadViewModel.pairState.collectAsState()
     var pairCode by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf("") }
     var deviceName by androidx.compose.runtime.remember {
@@ -244,6 +245,9 @@ fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, o
 
         // ---- 云端上传 ----
         Section("云端上传(Sodayo SH Drive)") {
+            uploadError?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("保存后自动上传")

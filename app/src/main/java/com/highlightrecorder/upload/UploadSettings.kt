@@ -1,17 +1,32 @@
 package com.highlightrecorder.upload
 
 import android.content.Context
+import androidx.datastore.core.CorruptionException
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import java.io.IOException
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
-private val Context.uploadDataStore by preferencesDataStore(name = "upload_settings")
+/**
+ * 文件损坏时恢复为空配置(fail-closed:enabled=false、地址为空 → 上传被阻断),
+ * 而不是让读取方崩溃。设备配对凭据在 DeviceTokenStore(SharedPreferences),不受影响。
+ */
+private val Context.uploadDataStore by preferencesDataStore(
+    name = "upload_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 /**
  * 云端上传配置(独立于录制设置的 DataStore 文件)。
@@ -40,6 +55,12 @@ data class UploadSettings(
      */
     fun canAutoQueue(paired: Boolean): Boolean =
         enabled && serverUrlValid && (paired || token.isNotBlank())
+}
+
+/** [UploadSettingsRepository.update] 的结果;仅 [Success] 表示变换已落盘。 */
+sealed interface UploadSettingsUpdateResult {
+    data object Success : UploadSettingsUpdateResult
+    data class Failure(val cause: Throwable) : UploadSettingsUpdateResult
 }
 
 /**
@@ -72,19 +93,62 @@ class UploadSettingsRepository internal constructor(
         targetFolder = p[Keys.TARGET_FOLDER] ?: "/手机取证",
     )
 
-    val settings: Flow<UploadSettings> = dataStore.data.map { fromPrefs(it) }
+    /**
+     * 最近一次读取失败(供 UI 观察)。
+     *
+     * 读取失败时 [settings] 会 fail-closed 发出默认值,该事件让 UI 能区分
+     * 「用户主动关闭上传」与「存储不可用」。replay=1 保证订阅晚于失败发生时
+     * (catch 内 tryEmit)也能收到。
+     */
+    private val _readErrors = MutableSharedFlow<Throwable>(
+        replay = 1,
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val readErrors: SharedFlow<Throwable> = _readErrors
+
+    /**
+     * 设置流。
+     *
+     * 读取失败(IOException / CorruptionException)时:向 [readErrors] 上报,
+     * 并发出 fail-closed 的默认 [UploadSettings](enabled=false、地址为空 → 上传阻断)。
+     *
+     * 取舍:[catch] 之后该 Flow 完成,本订阅不再跟随后续写入;需要最新值时用
+     * [snapshot] 重新订阅(DataStore 的 `data` 是冷流),下一次读取成功即可恢复。
+     */
+    val settings: Flow<UploadSettings> = dataStore.data
+        .map { fromPrefs(it) }
+        .catch { e ->
+            _readErrors.tryEmit(e)
+            emit(UploadSettings())
+        }
 
     suspend fun snapshot(): UploadSettings = settings.first()
 
-    suspend fun update(transform: (UploadSettings) -> UploadSettings) {
-        dataStore.edit { p ->
-            val next = transform(fromPrefs(p))
-            p[Keys.ENABLED] = next.enabled
-            p[Keys.SERVER_URL] = next.serverUrl.trim()
-            p[Keys.TOKEN] = next.token.trim()
-            p[Keys.WIFI_ONLY] = next.wifiOnly
-            p[Keys.DELETE_AFTER] = next.deleteAfterUpload
-            p[Keys.TARGET_FOLDER] = next.targetFolder.trim()
+    /**
+     * 写入设置。I/O 失败(含文件损坏)不向调用方抛出,以 [UploadSettingsUpdateResult]
+     * 返回;失败时 DataStore 事务不提交,旧值保持不变。
+     */
+    suspend fun update(
+        transform: (UploadSettings) -> UploadSettings,
+    ): UploadSettingsUpdateResult {
+        return try {
+            dataStore.edit { p ->
+                val next = transform(fromPrefs(p))
+                p[Keys.ENABLED] = next.enabled
+                p[Keys.SERVER_URL] = next.serverUrl.trim()
+                p[Keys.TOKEN] = next.token.trim()
+                p[Keys.WIFI_ONLY] = next.wifiOnly
+                p[Keys.DELETE_AFTER] = next.deleteAfterUpload
+                p[Keys.TARGET_FOLDER] = next.targetFolder.trim()
+            }
+            UploadSettingsUpdateResult.Success
+        } catch (e: CorruptionException) {
+            // CorruptionException 是 IOException 的子类;单独捕获保留语义。
+            // 生产环境已配置 ReplaceFileCorruptionHandler,正常不会走到这里。
+            UploadSettingsUpdateResult.Failure(e)
+        } catch (e: IOException) {
+            UploadSettingsUpdateResult.Failure(e)
         }
     }
 }

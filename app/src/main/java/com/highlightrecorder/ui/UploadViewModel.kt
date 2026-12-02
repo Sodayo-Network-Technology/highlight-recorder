@@ -8,12 +8,15 @@ import com.highlightrecorder.upload.Deps
 import com.highlightrecorder.upload.UploadCoordinator
 import com.highlightrecorder.upload.UploadScheduler
 import com.highlightrecorder.upload.UploadSettings
+import com.highlightrecorder.upload.UploadSettingsUpdateResult
 import com.highlightrecorder.upload.savedTarget
 import com.highlightrecorder.upload.auth.DevicePairingClient
 import com.highlightrecorder.upload.db.UploadTaskEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
@@ -27,6 +30,10 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
 
     val settings: StateFlow<UploadSettings> = deps.settingsRepo.settings
         .stateIn(viewModelScope, SharingStarted.Lazily, UploadSettings())
+
+    /** 上传设置读取/保存错误(UI 错误色提示);null 表示当前无错误。 */
+    private val _settingsError = MutableStateFlow<String?>(null)
+    val settingsError: StateFlow<String?> = _settingsError
 
     /** 设备配对状态(交接单 §3:sdkt_ Token 存 Keystore,90 天有效,无在线轮换)。 */
     data class PairUiState(
@@ -42,6 +49,13 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         refreshPairState()
+        viewModelScope.launch {
+            // 读取失败会让 settings fail-closed 为默认值;这里把原因暴露给 UI,
+            // 避免与「用户主动关闭上传」混淆。
+            deps.settingsRepo.readErrors.collect {
+                _settingsError.value = SETTINGS_READ_ERROR
+            }
+        }
     }
 
     fun refreshPairState() {
@@ -96,13 +110,27 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
 
     fun updateSettings(transform: (UploadSettings) -> UploadSettings) {
         viewModelScope.launch {
-            val old = deps.settingsRepo.snapshot()
-            deps.settingsRepo.update(transform)
-            val next = deps.settingsRepo.snapshot()
-            // WorkManager 约束在入队时固定:wifiOnly 变化需对 pending 任务重新入队,
-            // 否则已排队任务一直沿用旧约束(如切"仅 Wi-Fi"后仍走流量/反之傻等 Wi-Fi)
-            if (old.wifiOnly != next.wifiOnly) {
-                UploadCoordinator.onWifiOnlyChanged(getApplication(), next.wifiOnly)
+            try {
+                val old = deps.settingsRepo.snapshot()
+                when (val result = deps.settingsRepo.update(transform)) {
+                    is UploadSettingsUpdateResult.Failure -> {
+                        // 写入失败不半应用;错误展示给 UI,下一次成功保存时清除。
+                        _settingsError.value = SETTINGS_SAVE_ERROR
+                        return@launch
+                    }
+                    UploadSettingsUpdateResult.Success -> _settingsError.value = null
+                }
+                val next = deps.settingsRepo.snapshot()
+                // WorkManager 约束在入队时固定:wifiOnly 变化需对 pending 任务重新入队,
+                // 否则已排队任务一直沿用旧约束(如切"仅 Wi-Fi"后仍走流量/反之傻等 Wi-Fi)
+                if (old.wifiOnly != next.wifiOnly) {
+                    UploadCoordinator.onWifiOnlyChanged(getApplication(), next.wifiOnly)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 兜底:任何未预期异常都不得逃逸 viewModelScope(否则 → 主线程崩溃)
+                _settingsError.value = SETTINGS_SAVE_ERROR
             }
         }
     }
@@ -174,6 +202,9 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        private const val SETTINGS_SAVE_ERROR = "设置未能保存：存储不可写，请检查手机存储空间后重试"
+        private const val SETTINGS_READ_ERROR = "设置读取失败：存储不可用，已回退默认配置"
+
         fun stateLabel(state: String): String = when (state) {
             UploadTaskEntity.STATE_QUEUED -> "排队中"
             UploadTaskEntity.STATE_UPLOADING -> "上传中"
