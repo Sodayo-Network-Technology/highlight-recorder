@@ -1,6 +1,8 @@
 package com.highlightrecorder.upload
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -40,7 +42,17 @@ data class UploadSettings(
         enabled && serverUrlValid && (paired || token.isNotBlank())
 }
 
-class UploadSettingsRepository(private val context: Context) {
+/**
+ * 云端上传配置仓库。
+ *
+ * 主构造接收可注入的 [DataStore](JVM 单元测试用测试替身);
+ * 生产代码通过 [UploadSettingsRepository]`(Context)` 委托到
+ * [Context.uploadDataStore]。DataStore 文件名与 key 保持不变。
+ */
+class UploadSettingsRepository internal constructor(
+    private val dataStore: DataStore<Preferences>,
+) {
+    constructor(context: Context) : this(context.uploadDataStore)
 
     private object Keys {
         val ENABLED = booleanPreferencesKey("upload_enabled")
@@ -60,12 +72,12 @@ class UploadSettingsRepository(private val context: Context) {
         targetFolder = p[Keys.TARGET_FOLDER] ?: "/手机取证",
     )
 
-    val settings: Flow<UploadSettings> = context.uploadDataStore.data.map { fromPrefs(it) }
+    val settings: Flow<UploadSettings> = dataStore.data.map { fromPrefs(it) }
 
     suspend fun snapshot(): UploadSettings = settings.first()
 
     suspend fun update(transform: (UploadSettings) -> UploadSettings) {
-        context.uploadDataStore.edit { p ->
+        dataStore.edit { p ->
             val next = transform(fromPrefs(p))
             p[Keys.ENABLED] = next.enabled
             p[Keys.SERVER_URL] = next.serverUrl.trim()
