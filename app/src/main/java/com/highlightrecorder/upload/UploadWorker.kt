@@ -15,6 +15,7 @@ import com.highlightrecorder.upload.db.UploadTaskEntity
 import com.highlightrecorder.upload.protocol.CloudreveV4Uploader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -101,7 +102,13 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 deps.repo.markUploading(id)
                 executeUpload(deps, task, settings, base, credentials, folder)
             } catch (c: CancellationException) {
-                throw c // PATCH-02 语义：取消透传（不标重试、不清凭据）
+                // PATCH-02 语义：取消透传（不标重试、不清凭据）；但任务已被 markUploading 置为
+                // UPLOADING，若原样透传会卡到进程重启。用 NonCancellable 先恢复 QUEUED
+                // （不改 retryCount、不动凭据），再重抛取消。
+                withContext(NonCancellable) {
+                    runCatching { deps.repo.markQueued(id) }
+                }
+                throw c
             } catch (e: UploadException) {
                 val attempt = runAttemptCount + 1
                 when (e.disposition) {
