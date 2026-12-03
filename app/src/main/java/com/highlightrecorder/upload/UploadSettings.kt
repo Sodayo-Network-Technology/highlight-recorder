@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.highlightrecorder.data.SettingsCorruptionSignal
 import java.io.IOException
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
@@ -22,12 +23,19 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 
 /**
- * 文件损坏时恢复为空配置(fail-closed:enabled=false、地址为空 → 上传被阻断),
- * 而不是让读取方崩溃。设备配对凭据在 DeviceTokenStore(SharedPreferences),不受影响。
+ * 生产损坏处理:上报进程级重置信号(供设置页显示「已恢复默认值」提示)后恢复空
+ * 配置(fail-closed:enabled=false、地址为空 → 上传被阻断,而不是让读取方崩溃;
+ * 设备配对凭据在 DeviceTokenStore,不受影响)。重置行为本身不变。拆成 internal
+ * 供 JVM 真路径测试复用同一 lambda(PreferenceDataStoreFactory.create + 预写坏字节)。
  */
+internal val uploadSettingsCorruptionRecovery: (Throwable) -> Preferences = {
+    SettingsCorruptionSignal.report(SettingsCorruptionSignal.Store.UPLOAD)
+    emptyPreferences()
+}
+
 private val Context.uploadDataStore by preferencesDataStore(
     name = "upload_settings",
-    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+    corruptionHandler = ReplaceFileCorruptionHandler(uploadSettingsCorruptionRecovery),
 )
 
 /**

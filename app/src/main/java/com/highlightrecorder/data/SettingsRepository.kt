@@ -24,12 +24,19 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 
 /**
- * 文件损坏时恢复为空配置(fail-closed:读取方得到 [RecordingSettings] 默认值),
- * 而不是让设置页/服务崩溃。
+ * 生产损坏处理:上报进程级重置信号(供设置页显示「已恢复默认值」提示)后恢复空
+ * 配置(fail-closed:读取方得到 [RecordingSettings] 默认值,而不是让设置页/服务
+ * 崩溃)。重置行为本身不变。拆成 internal 供 JVM 真路径测试复用同一 lambda
+ * (PreferenceDataStoreFactory.create + 预写坏字节)。
  */
+internal val recordingSettingsCorruptionRecovery: (Throwable) -> Preferences = {
+    SettingsCorruptionSignal.report(SettingsCorruptionSignal.Store.RECORDING)
+    emptyPreferences()
+}
+
 private val Context.dataStore by preferencesDataStore(
     name = "settings",
-    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+    corruptionHandler = ReplaceFileCorruptionHandler(recordingSettingsCorruptionRecovery),
 )
 
 /** [SettingsRepository.update] 的结果;仅 [Success] 表示变换已落盘。 */

@@ -47,8 +47,10 @@ import kotlin.math.roundToInt
 fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, onBack: () -> Unit) {
     val settings by viewModel.settings.collectAsState()
     val settingsError by viewModel.settingsError.collectAsState()
+    val settingsResetNotice by viewModel.settingsResetNotice.collectAsState()
     val upload by uploadViewModel.settings.collectAsState()
     val uploadError by uploadViewModel.settingsError.collectAsState()
+    val uploadResetNotice by uploadViewModel.settingsResetNotice.collectAsState()
     val pair by uploadViewModel.pairState.collectAsState()
     var pairCode by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf("") }
     var deviceName by androidx.compose.runtime.remember {
@@ -94,6 +96,11 @@ fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, o
 
         // Dft-I12-03：录制设置 DataStore 读取/保存失败提示（null 不渲染）。
         settingsError?.let {
+            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+
+        // 录制设置文件损坏被重置为默认值的提示（null 不渲染）。
+        settingsResetNotice?.let {
             Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         }
 
@@ -270,6 +277,10 @@ fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, o
         // ---- 云端上传 ----
         Section("云端上传(Sodayo SH Drive)") {
             uploadError?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+            // 上传设置文件损坏被重置为默认值的提示（null 不渲染）。
+            uploadResetNotice?.let {
                 Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
