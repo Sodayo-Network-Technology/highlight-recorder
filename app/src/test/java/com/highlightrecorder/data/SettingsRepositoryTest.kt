@@ -11,9 +11,12 @@ import com.highlightrecorder.testing.FakeDataStore
 import java.io.FileNotFoundException
 import java.io.IOException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -156,6 +159,42 @@ class SettingsRepositoryTest {
             "成功写入不得产生读取错误信号",
             withTimeoutOrNull(200) { repo.readErrors.first() },
         )
+    }
+
+    /**
+     * Codex P2 回归:瞬时读取失败后订阅不得永久结束。
+     * 前 2 次收集失败 → 每次先发 fail-closed 默认值,随后自动重订阅并恢复到真实持久化值。
+     */
+    @Test
+    fun transientReadFailure_recoversToPersistedValues() = runBlocking {
+        val fake = FakeDataStore(initial = legacyPrefs(), failReadsFirst = 2)
+        val repo = SettingsRepository(fake)
+
+        val emitted = withTimeoutOrNull(5_000) { repo.settings.take(3).toList() }
+
+        assertNotNull("读取恢复后流必须继续发出真实值,不得在 catch 后永久结束", emitted)
+        assertEquals(
+            "失败后必须继续订阅并恢复:期望 [默认, 默认, 真实值]",
+            3,
+            emitted!!.size,
+        )
+        assertEquals("第 1 次失败后 fail-closed", RecordingSettings(), emitted[0])
+        assertEquals("第 2 次失败后仍 fail-closed", RecordingSettings(), emitted[1])
+        assertEquals("重订阅成功后必须恢复持久化值", 45, emitted[2].rewindSeconds)
+        assertEquals("分辨率同步恢复", 1080, emitted[2].resolutionShortEdge)
+        assertEquals("帧率同步恢复", 60, emitted[2].frameRate)
+    }
+
+    /** 持续失败时按上限重试,最终以 fail-closed 默认值结束(不悬挂、不抛异常)。 */
+    @Test
+    fun persistentReadFailure_eventuallyEndsWithDefaults() = runBlocking {
+        val fake = FakeDataStore(initial = legacyPrefs(), failReadsFirst = Int.MAX_VALUE)
+        val repo = SettingsRepository(fake)
+
+        val emitted = withTimeoutOrNull(10_000) { repo.settings.take(4).toList() }
+
+        assertNotNull("重试耗尽后流必须结束", emitted)
+        assertTrue("重试期间始终 fail-closed", emitted!!.all { it == RecordingSettings() })
     }
 
     private fun legacyPrefs(): Preferences =

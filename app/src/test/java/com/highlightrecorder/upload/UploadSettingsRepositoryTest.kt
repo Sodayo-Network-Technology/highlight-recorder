@@ -9,10 +9,13 @@ import com.highlightrecorder.testing.FakeDataStore
 import java.io.FileNotFoundException
 import java.io.IOException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -170,6 +173,33 @@ class UploadSettingsRepositoryTest {
         assertNull(
             "成功写入不得产生读取错误信号",
             withTimeoutOrNull(200) { repo.readErrors.first() },
+        )
+    }
+
+    /**
+     * Codex P2 回归(上传侧同型):瞬时读取失败后订阅不得永久结束,
+     * 重订阅成功必须恢复真实持久化值。
+     */
+    @Test
+    fun transientReadFailure_recoversToPersistedValues() = runBlocking {
+        val fake = FakeDataStore(initial = legacyPrefs(), failReadsFirst = 2)
+        val repo = UploadSettingsRepository(fake)
+
+        val emitted = withTimeoutOrNull(5_000) { repo.settings.take(3).toList() }
+
+        assertNotNull("读取恢复后流必须继续发出真实值,不得在 catch 后永久结束", emitted)
+        assertEquals(
+            "失败后必须继续订阅并恢复:期望 [默认, 默认, 真实值]",
+            3,
+            emitted!!.size,
+        )
+        assertEquals("第 1 次失败后 fail-closed", UploadSettings(), emitted[0])
+        assertEquals("第 2 次失败后仍 fail-closed", UploadSettings(), emitted[1])
+        assertTrue("重订阅成功后恢复 enabled", emitted[2].enabled)
+        assertEquals(
+            "重订阅成功后恢复 serverUrl",
+            "https://legacy.example.com",
+            emitted[2].serverUrl,
         )
     }
 

@@ -12,12 +12,13 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.io.IOException
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 
 /**
  * 文件损坏时恢复为空配置(fail-closed:enabled=false、地址为空 → 上传被阻断),
@@ -113,14 +114,22 @@ class UploadSettingsRepository internal constructor(
      * 读取失败(IOException / CorruptionException)时:向 [readErrors] 上报,
      * 并发出 fail-closed 的默认 [UploadSettings](enabled=false、地址为空 → 上传阻断)。
      *
-     * 取舍:[catch] 之后该 Flow 完成,本订阅不再跟随后续写入;需要最新值时用
-     * [snapshot] 重新订阅(DataStore 的 `data` 是冷流),下一次读取成功即可恢复。
+     * 可恢复失败按 200/400/600ms 退避重订阅底层冷流,成功即恢复真实值——修复
+     * 「catch 结束流后 UploadViewModel 的 stateIn 永不更新」;重试耗尽才结束。
+     * 需要一次性最新值时用 [snapshot]。
      */
     val settings: Flow<UploadSettings> = dataStore.data
         .map { fromPrefs(it) }
-        .catch { e ->
-            _readErrors.tryEmit(e)
-            emit(UploadSettings())
+        .retryWhen { cause, attempt ->
+            val retriable = cause is IOException && attempt < READ_RETRY_LIMIT
+            _readErrors.tryEmit(cause)
+            emit(UploadSettings()) // 失败期间保持 fail-closed
+            if (retriable) {
+                delay(READ_RETRY_BASE_DELAY_MS * (attempt + 1))
+                true
+            } else {
+                false
+            }
         }
 
     suspend fun snapshot(): UploadSettings = settings.first()
@@ -150,5 +159,13 @@ class UploadSettingsRepository internal constructor(
         } catch (e: IOException) {
             UploadSettingsUpdateResult.Failure(e)
         }
+    }
+
+    private companion object {
+        /** 读取失败后的重订阅次数上限(含首次失败后的 3 次重试)。 */
+        const val READ_RETRY_LIMIT = 3L
+
+        /** 线性退避基数:200/400/600ms。 */
+        const val READ_RETRY_BASE_DELAY_MS = 200L
     }
 }

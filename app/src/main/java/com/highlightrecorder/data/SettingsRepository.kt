@@ -15,11 +15,12 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.io.IOException
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 
 /**
  * 文件损坏时恢复为空配置(fail-closed:读取方得到 [RecordingSettings] 默认值),
@@ -114,14 +115,22 @@ class SettingsRepository internal constructor(
      * 已使用的安全录制基线:内部音频(不需麦克风)、720p/30fps/8Mbps、30s 回退,
      * 服务在读取失败期间按此运行,不会因坏文件起不来。
      *
-     * 取舍:[catch] 之后该 Flow 完成,本订阅不再跟随后续写入;重新收集
-     * (DataStore 的 `data` 是冷流)即可在下一次读取成功时恢复。
+     * 可恢复失败(IOException,含 CorruptionException)按 200/400/600ms 退避重订阅底层
+     * 冷流,成功即恢复真实值——修复「catch 结束流后 MainViewModel 的 eager stateIn
+     * 永不更新,设置长期停在默认值」。重试耗尽才结束(结束前已再发默认值)。
      */
     val settings: Flow<RecordingSettings> = dataStore.data
         .map { fromPrefs(it) }
-        .catch { e ->
-            _readErrors.tryEmit(e)
-            emit(RecordingSettings())
+        .retryWhen { cause, attempt ->
+            val retriable = cause is IOException && attempt < READ_RETRY_LIMIT
+            _readErrors.tryEmit(cause)
+            emit(RecordingSettings()) // 失败期间保持 fail-closed
+            if (retriable) {
+                delay(READ_RETRY_BASE_DELAY_MS * (attempt + 1))
+                true
+            } else {
+                false
+            }
         }
 
     /**
@@ -143,5 +152,13 @@ class SettingsRepository internal constructor(
         } catch (e: IOException) {
             RecordingSettingsUpdateResult.Failure(e)
         }
+    }
+
+    private companion object {
+        /** 读取失败后的重订阅次数上限(含首次失败后的 3 次重试)。 */
+        const val READ_RETRY_LIMIT = 3L
+
+        /** 线性退避基数:200/400/600ms。 */
+        const val READ_RETRY_BASE_DELAY_MS = 200L
     }
 }
