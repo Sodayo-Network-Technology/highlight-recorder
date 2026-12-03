@@ -5,8 +5,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.highlightrecorder.data.RecordingSettings
 import com.highlightrecorder.data.RecordingSettingsUpdateResult
+import com.highlightrecorder.data.SettingsCorruptionSignal
 import com.highlightrecorder.data.SettingsHolder
 import com.highlightrecorder.data.SettingsRepository
+import com.highlightrecorder.data.SettingsResetNoticeController
 import com.highlightrecorder.service.RecordingService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +29,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 录制设置读取/保存错误(UI 错误色提示);null 表示当前无错误。 */
     private val _settingsError = MutableStateFlow<String?>(null)
     val settingsError: StateFlow<String?> = _settingsError
+
+    /**
+     * 录制设置 DataStore 文件损坏被重置为默认值的提示(错误色提示行);
+     * null=无需提示。信号由 [SettingsCorruptionSignal] 进程级上报,
+     * 一旦出现保持到进程结束(与内存态已回落默认值一致)。
+     */
+    val settingsResetNotice: StateFlow<String?> = SettingsResetNoticeController(
+        SettingsCorruptionSignal.stores,
+        viewModelScope,
+    ).recordingNotice
 
     init {
         viewModelScope.launch {
