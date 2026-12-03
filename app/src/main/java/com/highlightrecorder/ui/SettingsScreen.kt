@@ -46,6 +46,7 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, onBack: () -> Unit) {
     val settings by viewModel.settings.collectAsState()
+    val settingsError by viewModel.settingsError.collectAsState()
     val upload by uploadViewModel.settings.collectAsState()
     val uploadError by uploadViewModel.settingsError.collectAsState()
     val pair by uploadViewModel.pairState.collectAsState()
@@ -90,6 +91,11 @@ fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, o
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Text("设置", style = MaterialTheme.typography.headlineSmall)
+
+        // Dft-I12-03：录制设置 DataStore 读取/保存失败提示（null 不渲染）。
+        settingsError?.let {
+            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
 
         // ---- 回退时长 ----
         Section("回退时长: ${settings.rewindSeconds} 秒") {

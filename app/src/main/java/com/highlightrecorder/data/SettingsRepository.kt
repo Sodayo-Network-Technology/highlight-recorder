@@ -1,21 +1,52 @@
 package com.highlightrecorder.data
 
 import android.content.Context
+import androidx.datastore.core.CorruptionException
+import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import java.io.IOException
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 
-private val Context.dataStore by preferencesDataStore(name = "settings")
+/**
+ * 文件损坏时恢复为空配置(fail-closed:读取方得到 [RecordingSettings] 默认值),
+ * 而不是让设置页/服务崩溃。
+ */
+private val Context.dataStore by preferencesDataStore(
+    name = "settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
-/** 设置持久化(DataStore)。服务启动时经 [SettingsHolder] 读取快照。 */
-class SettingsRepository(private val context: Context) {
+/** [SettingsRepository.update] 的结果;仅 [Success] 表示变换已落盘。 */
+sealed interface RecordingSettingsUpdateResult {
+    data object Success : RecordingSettingsUpdateResult
+    data class Failure(val cause: Throwable) : RecordingSettingsUpdateResult
+}
+
+/**
+ * 设置持久化(DataStore)。服务启动时经 [SettingsHolder] 读取快照。
+ *
+ * 主构造接收可注入的 [DataStore](JVM 单元测试用测试替身);
+ * 生产代码通过 [SettingsRepository]`(Context)` 委托到 [Context.dataStore]。
+ * DataStore 文件名与 key 保持不变。
+ */
+class SettingsRepository internal constructor(
+    private val dataStore: DataStore<Preferences>,
+) {
+    constructor(context: Context) : this(context.dataStore)
 
     private object Keys {
         val REWIND = intPreferencesKey("rewind_seconds")
@@ -61,11 +92,56 @@ class SettingsRepository(private val context: Context) {
         p[Keys.TRASH_DAYS] = s.trashAutoDeleteDays
     }
 
-    val settings: Flow<RecordingSettings> = context.dataStore.data.map { fromPrefs(it) }
+    /**
+     * 最近一次读取失败(供 UI 观察)。
+     *
+     * 读取失败时 [settings] 会 fail-closed 发出默认值;该事件让 UI 能区分
+     * 「用户主动改设置」与「存储不可用」。replay=1 保证订阅晚于失败发生时
+     * (catch 内 tryEmit)也能收到。
+     */
+    private val _readErrors = MutableSharedFlow<Throwable>(
+        replay = 1,
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val readErrors: SharedFlow<Throwable> = _readErrors
 
-    suspend fun update(transform: (RecordingSettings) -> RecordingSettings) {
-        context.dataStore.edit { p ->
-            writeTo(p, transform(fromPrefs(p)))
+    /**
+     * 设置流。
+     *
+     * 读取失败(IOException / CorruptionException)时:向 [readErrors] 上报,
+     * 并发出 fail-closed 的 [RecordingSettings] 默认值——即 [SettingsHolder]
+     * 已使用的安全录制基线:内部音频(不需麦克风)、720p/30fps/8Mbps、30s 回退,
+     * 服务在读取失败期间按此运行,不会因坏文件起不来。
+     *
+     * 取舍:[catch] 之后该 Flow 完成,本订阅不再跟随后续写入;重新收集
+     * (DataStore 的 `data` 是冷流)即可在下一次读取成功时恢复。
+     */
+    val settings: Flow<RecordingSettings> = dataStore.data
+        .map { fromPrefs(it) }
+        .catch { e ->
+            _readErrors.tryEmit(e)
+            emit(RecordingSettings())
+        }
+
+    /**
+     * 写入设置。I/O 失败(含文件损坏)不向调用方抛出,以
+     * [RecordingSettingsUpdateResult] 返回;失败时 DataStore 事务不提交,旧值保持不变。
+     */
+    suspend fun update(
+        transform: (RecordingSettings) -> RecordingSettings,
+    ): RecordingSettingsUpdateResult {
+        return try {
+            dataStore.edit { p ->
+                writeTo(p, transform(fromPrefs(p)))
+            }
+            RecordingSettingsUpdateResult.Success
+        } catch (e: CorruptionException) {
+            // CorruptionException 是 IOException 的子类;单独捕获保留语义。
+            // 生产环境已配置 ReplaceFileCorruptionHandler,正常不会走到这里。
+            RecordingSettingsUpdateResult.Failure(e)
+        } catch (e: IOException) {
+            RecordingSettingsUpdateResult.Failure(e)
         }
     }
 }

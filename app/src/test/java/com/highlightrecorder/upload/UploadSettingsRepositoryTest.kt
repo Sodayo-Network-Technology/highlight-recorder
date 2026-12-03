@@ -1,17 +1,14 @@
 package com.highlightrecorder.upload
 
 import androidx.datastore.core.CorruptionException
-import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
+import com.highlightrecorder.testing.FakeDataStore
 import java.io.FileNotFoundException
 import java.io.IOException
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
@@ -24,7 +21,8 @@ import org.junit.Test
 /**
  * Dft-I12-01 回归测试:上传设置 DataStore I/O 失败不得令调用方崩溃。
  *
- * 测试替身 [FakeDataStore] 注入 [DataStore],不依赖 Android 设备/真实文件系统。
+ * 测试替身 [FakeDataStore](com.highlightrecorder.testing)注入 [DataStore],
+ * 不依赖 Android 设备/真实文件系统。
  */
 class UploadSettingsRepositoryTest {
 
@@ -184,26 +182,6 @@ class UploadSettingsRepositoryTest {
             this[booleanPreferencesKey("upload_delete_after")] = false
             this[stringPreferencesKey("upload_target_folder")] = "/手机取证"
         }.toPreferences()
-
-    private class FakeDataStore(
-        initial: Preferences = emptyPreferences(),
-        private val readFailure: Throwable? = null,
-        private val writeFailure: Throwable? = null,
-    ) : DataStore<Preferences> {
-
-        private val state = MutableStateFlow(initial)
-
-        override val data: Flow<Preferences> = readFailure?.let { failure ->
-            flow { throw failure }
-        } ?: state
-
-        override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences {
-            writeFailure?.let { throw it }
-            val next = transform(state.value)
-            state.value = next
-            return next
-        }
-    }
 
     private companion object {
         const val WRITE_FAILURE_MESSAGE =

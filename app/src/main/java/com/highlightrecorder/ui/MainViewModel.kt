@@ -4,12 +4,15 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.highlightrecorder.data.RecordingSettings
+import com.highlightrecorder.data.RecordingSettingsUpdateResult
 import com.highlightrecorder.data.SettingsHolder
 import com.highlightrecorder.data.SettingsRepository
 import com.highlightrecorder.service.RecordingService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -21,21 +24,46 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val settings: StateFlow<RecordingSettings> = settingsRepo.settings
         .stateIn(viewModelScope, SharingStarted.Eagerly, RecordingSettings())
 
+    /** 录制设置读取/保存错误(UI 错误色提示);null 表示当前无错误。 */
+    private val _settingsError = MutableStateFlow<String?>(null)
+    val settingsError: StateFlow<String?> = _settingsError
+
     init {
         viewModelScope.launch {
             settings.collect { SettingsHolder.current = it }
+        }
+        viewModelScope.launch {
+            // 读取失败会让 settings fail-closed 为默认值;把原因暴露给 UI。
+            settingsRepo.readErrors.collect {
+                _settingsError.value = SETTINGS_READ_ERROR
+            }
         }
     }
 
     fun updateSettings(transform: (RecordingSettings) -> RecordingSettings) {
         viewModelScope.launch {
-            settingsRepo.update(transform)
-            // 录制中时让服务重建悬浮窗(隐藏/透明度/大小实时生效);未录制时服务收到即自停
-            val ctx = getApplication<Application>()
-            ctx.startService(
-                android.content.Intent(ctx, RecordingService::class.java)
-                    .setAction(RecordingService.ACTION_REFRESH_OVERLAY),
-            )
+            try {
+                when (val result = settingsRepo.update(transform)) {
+                    is RecordingSettingsUpdateResult.Failure -> {
+                        // 写入失败不半应用;错误展示给 UI,下一次成功保存时清除。
+                        _settingsError.value = SETTINGS_SAVE_ERROR
+                        return@launch
+                    }
+                    RecordingSettingsUpdateResult.Success -> _settingsError.value = null
+                }
+                // 录制中时让服务重建悬浮窗(隐藏/透明度/大小实时生效);未录制时服务收到即自停。
+                // 仅在保存成功后刷新:失败时不应把落盘失败的设置推给服务。
+                val ctx = getApplication<Application>()
+                ctx.startService(
+                    android.content.Intent(ctx, RecordingService::class.java)
+                        .setAction(RecordingService.ACTION_REFRESH_OVERLAY),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 兜底:任何未预期异常都不得逃逸 viewModelScope(否则 → 主线程崩溃)
+                _settingsError.value = SETTINGS_SAVE_ERROR
+            }
         }
     }
 
@@ -96,5 +124,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     .setAction(RecordingService.ACTION_SAVE),
             )
         }
+    }
+
+    private companion object {
+        const val SETTINGS_SAVE_ERROR = "录制设置未能保存：存储不可写，请检查手机存储空间后重试"
+        const val SETTINGS_READ_ERROR = "录制设置读取失败，已按默认值运行；请检查手机存储空间后重试"
     }
 }
