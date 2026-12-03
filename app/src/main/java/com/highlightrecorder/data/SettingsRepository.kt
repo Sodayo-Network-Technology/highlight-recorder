@@ -19,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 
@@ -115,23 +116,25 @@ class SettingsRepository internal constructor(
      * 已使用的安全录制基线:内部音频(不需麦克风)、720p/30fps/8Mbps、30s 回退,
      * 服务在读取失败期间按此运行,不会因坏文件起不来。
      *
-     * 可恢复失败(IOException,含 CorruptionException)按 200/400/600ms 退避重订阅底层
-     * 冷流,成功即恢复真实值——修复「catch 结束流后 MainViewModel 的 eager stateIn
-     * 永不更新,设置长期停在默认值」。重试耗尽才结束(结束前已再发默认值)。
+     * 可恢复失败(IOException,含 CorruptionException)按 200ms 起线性退避、封顶 5s
+     * **持续重订阅**底层冷流,成功即恢复真实值——既修复「catch 结束流后
+     * MainViewModel 的 eager stateIn 永不更新」,也保证存储持续不可读时不会
+     * 「重试耗尽即抛出」打崩收集方(Codex P1)。
      */
     val settings: Flow<RecordingSettings> = dataStore.data
         .map { fromPrefs(it) }
         .retryWhen { cause, attempt ->
-            val retriable = cause is IOException && attempt < READ_RETRY_LIMIT
             _readErrors.tryEmit(cause)
             emit(RecordingSettings()) // 失败期间保持 fail-closed
-            if (retriable) {
-                delay(READ_RETRY_BASE_DELAY_MS * (attempt + 1))
+            if (cause is IOException) {
+                delay(minOf(READ_RETRY_BASE_DELAY_MS * (attempt + 1), READ_RETRY_MAX_DELAY_MS))
                 true
             } else {
                 false
             }
         }
+        // 非 I/O 终止路径:上面已上报并 emit 默认值,这里只阻止异常逃逸到 stateIn。
+        .catch { }
 
     /**
      * 写入设置。I/O 失败(含文件损坏)不向调用方抛出,以
@@ -155,10 +158,10 @@ class SettingsRepository internal constructor(
     }
 
     private companion object {
-        /** 读取失败后的重订阅次数上限(含首次失败后的 3 次重试)。 */
-        const val READ_RETRY_LIMIT = 3L
-
-        /** 线性退避基数:200/400/600ms。 */
+        /** 线性退避基数:200/400/600…ms。 */
         const val READ_RETRY_BASE_DELAY_MS = 200L
+
+        /** 持续不可读时的退避封顶,避免无限制拉长重试间隔。 */
+        const val READ_RETRY_MAX_DELAY_MS = 5_000L
     }
 }

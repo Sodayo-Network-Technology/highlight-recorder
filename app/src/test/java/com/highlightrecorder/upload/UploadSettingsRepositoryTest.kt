@@ -203,6 +203,19 @@ class UploadSettingsRepositoryTest {
         )
     }
 
+    /** Codex P1(第 2 轮)回归:上传侧持续读取失败同样不得把异常抛给收集方。 */
+    @Test
+    fun persistentReadFailure_keepsFailingClosedWithoutThrowing() = runBlocking {
+        val fake = FakeDataStore(initial = legacyPrefs(), failReadsFirst = Int.MAX_VALUE)
+        val repo = UploadSettingsRepository(fake)
+
+        val emitted = withTimeoutOrNull(10_000) { repo.settings.take(5).toList() }
+
+        assertNotNull("持续失败也不得结束/抛出,必须保持 fail-closed", emitted)
+        assertEquals("必须持续发出默认值", 5, emitted!!.size)
+        assertTrue("重试期间始终 fail-closed", emitted.all { it == UploadSettings() })
+    }
+
     private fun legacyPrefs(): Preferences =
         emptyPreferences().toMutablePreferences().apply {
             this[booleanPreferencesKey("upload_enabled")] = true

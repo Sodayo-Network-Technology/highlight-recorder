@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
@@ -114,23 +115,25 @@ class UploadSettingsRepository internal constructor(
      * 读取失败(IOException / CorruptionException)时:向 [readErrors] 上报,
      * 并发出 fail-closed 的默认 [UploadSettings](enabled=false、地址为空 → 上传阻断)。
      *
-     * 可恢复失败按 200/400/600ms 退避重订阅底层冷流,成功即恢复真实值——修复
-     * 「catch 结束流后 UploadViewModel 的 stateIn 永不更新」;重试耗尽才结束。
+     * 可恢复失败按 200ms 起线性退避、封顶 5s **持续重订阅**底层冷流,成功即恢复
+     * 真实值——既修复「catch 结束流后 UploadViewModel 的 stateIn 永不更新」,
+     * 也保证存储持续不可读时不会「重试耗尽即抛出」打崩收集方(Codex P1)。
      * 需要一次性最新值时用 [snapshot]。
      */
     val settings: Flow<UploadSettings> = dataStore.data
         .map { fromPrefs(it) }
         .retryWhen { cause, attempt ->
-            val retriable = cause is IOException && attempt < READ_RETRY_LIMIT
             _readErrors.tryEmit(cause)
             emit(UploadSettings()) // 失败期间保持 fail-closed
-            if (retriable) {
-                delay(READ_RETRY_BASE_DELAY_MS * (attempt + 1))
+            if (cause is IOException) {
+                delay(minOf(READ_RETRY_BASE_DELAY_MS * (attempt + 1), READ_RETRY_MAX_DELAY_MS))
                 true
             } else {
                 false
             }
         }
+        // 非 I/O 终止路径:上面已上报并 emit 默认值,这里只阻止异常逃逸到 stateIn。
+        .catch { }
 
     suspend fun snapshot(): UploadSettings = settings.first()
 
@@ -162,10 +165,10 @@ class UploadSettingsRepository internal constructor(
     }
 
     private companion object {
-        /** 读取失败后的重订阅次数上限(含首次失败后的 3 次重试)。 */
-        const val READ_RETRY_LIMIT = 3L
-
-        /** 线性退避基数:200/400/600ms。 */
+        /** 线性退避基数:200/400/600…ms。 */
         const val READ_RETRY_BASE_DELAY_MS = 200L
+
+        /** 持续不可读时的退避封顶,避免无限制拉长重试间隔。 */
+        const val READ_RETRY_MAX_DELAY_MS = 5_000L
     }
 }
