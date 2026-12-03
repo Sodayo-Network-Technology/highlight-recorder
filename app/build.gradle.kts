@@ -14,12 +14,22 @@ android {
         applicationId = "com.highlightrecorder"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.2.3"
+        // PATCH-APK-03b：改投竞态收口（升级路径 code 递增）
+        versionCode = 13
+        versionName = "1.2.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val rcKeystoreReady = System.getenv("RC_KEYSTORE_PATH")
+        ?.let { file(it).exists() } == true
+    if (!rcKeystoreReady) {
+        logger.warn(
+            "RC signing credentials absent (RC_KEYSTORE_PATH/RC_STORE_PASSWORD/RC_KEY_ALIAS). " +
+                "assembleRc will produce an UNSIGNED APK for the Owner to sign; " +
+                "formal signing keys must be supplied by the Owner."
+        )
+    }
     signingConfigs {
         create("rc") {
             // release-CANDIDATE signing, credentials ONLY from the environment
@@ -49,7 +59,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("rc")
+            // R42：无 Owner 凭据时不引用空的 rc 签名配置——assembleRc 产出
+            // 未签名 APK（可交付 Owner 用其自有密钥签名），而不是以
+            // "SigningConfig rc is missing required property storeFile" 失败。
+            // 有凭据时行为不变（env 注入，密钥永不入仓）。
+            signingConfig = if (rcKeystoreReady) signingConfigs.getByName("rc") else null
             buildConfigField("boolean", "ALLOW_PRIVATE_BASE_URL", "false")
         }
         release {
@@ -58,6 +72,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // R31-4（GPT 6961641422）：BaseUrlValidator 引用该 BuildConfig 字段，
+            // release 此前未定义=compileReleaseKotlin 必败（上游遗留；历史包均走
+            // rc 变体故未暴露）。显式 false：发行红线严格 HTTPS+公网不变。
+            buildConfigField("boolean", "ALLOW_PRIVATE_BASE_URL", "false")
         }
     }
 

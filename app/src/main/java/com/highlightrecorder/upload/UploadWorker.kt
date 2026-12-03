@@ -13,7 +13,9 @@ import androidx.work.WorkerParameters
 import com.highlightrecorder.upload.auth.SodayoDeviceCredentialProvider
 import com.highlightrecorder.upload.db.UploadTaskEntity
 import com.highlightrecorder.upload.protocol.CloudreveV4Uploader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -22,8 +24,9 @@ import kotlinx.coroutines.sync.withLock
  * 上传执行器:读取 Room 任务 → 哈希 → Cloudreve 三步协议 → 状态回写。
  *
  * 错误处置遵循对接协议 §7;单并发由 [Deps.uploadMutex] 保证(§7 建议并发 1)。
- * PAUSE_FOR_REAUTH 返回 failure 结束重试,等用户重新配置后由「上传队列页」或
- * 下次 App 启动的 reconcile 重新入队。
+ * PAUSE_FOR_REAUTH 返回 failure 结束重试,等用户重新配对(成功回调立即恢复,
+ * UploadCoordinator.resumeAfterAuthRestored)、手动重试或下次 App 启动的
+ * reconcile 重新入队。
  */
 class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
@@ -31,65 +34,115 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val app = applicationContext
         val deps = Deps.get(app)
         val id = inputData.getString(KEY_TASK_ID) ?: return Result.failure()
-        val task = deps.repo.byId(id) ?: return Result.failure()
-        if (task.state == UploadTaskEntity.STATE_DONE) return Result.success()
-
-        if (runAttemptCount >= ErrorPolicy.MAX_ATTEMPTS) {
-            deps.repo.markFailed(id, "重试 ${runAttemptCount} 次后放弃,请手动重试")
-            return Result.failure()
-        }
-
-        val settings = deps.settingsRepo.snapshot()
-        val paired = deps.tokenStore.isPaired()
-        if (!settings.enabled || !settings.serverUrlValid || (!paired && settings.token.isBlank())) {
-            deps.repo.markRetryWait(id, runAttemptCount + 1, null, "上传未配置或未配对,请到设置页完成配置/配对")
-            return Result.failure()
-        }
-        val base = BaseUrlValidator.validate(settings.serverUrl) ?: run {
-            deps.repo.markFailed(id, "服务器地址无效(仅允许 https 公网地址)")
-            return Result.failure()
-        }
-
-        runCatching { setForeground(buildForegroundInfo(task.fileName)) }
-
-        deps.repo.markUploading(id)
-        return try {
-            deps.uploadMutex.withLock {
-                executeUpload(deps, task, settings, base, paired)
+        return deps.uploadMutex.withLock {
+            // PATCH-APK-03b：持锁后重读任务/settings/配对快照——DONE 检查先于任何
+            // 状态写（旧 WorkRequest 不得把 DONE 改回 RETRY_WAIT）；settings 也在锁内读，
+            // 与 retarget 同一临界区，避免「读到旧任务再被改投」的覆盖竞态。
+            val task = deps.repo.byId(id) ?: return@withLock Result.failure()
+            if (task.state == UploadTaskEntity.STATE_DONE) return@withLock Result.success()
+            val settings = deps.settingsRepo.snapshot()
+            if (!settings.enabled) {
+                deps.repo.markRetryWait(id, runAttemptCount + 1, null, "上传未启用,请到设置页开启")
+                return@withLock Result.failure()
             }
-        } catch (e: UploadException) {
-            val attempt = runAttemptCount + 1
-            when (e.disposition) {
-                RetryDisposition.PERMANENT -> {
-                    deps.repo.markFailed(id, diagnose(e))
-                    Result.failure()
+            if (runAttemptCount >= ErrorPolicy.MAX_ATTEMPTS) {
+                deps.repo.markFailed(id, "重试 ${runAttemptCount} 次后放弃,请手动重试")
+                return@withLock Result.failure()
+            }
+            // 旧 WorkRequest 只允许驱动 QUEUED/RETRY_WAIT；UNRESOLVED/AUTH_SUSPECT/
+            // FAILED 必须先经用户逐项动作，不得被历史调度静默重跑。
+            if (!isUploadRunnableState(task.state)) {
+                return@withLock Result.failure()
+            }
+
+            val binding = deps.tokenStore.uploadSnapshot()
+            val hasCredentialRecord = deps.tokenStore.hasCredentialRecord()
+            // 开发静态令牌路径：仅 DEBUG + 无任何配对记录 + 令牌非空（release 永不旁路）
+            val staticFallback = binding == null && !hasCredentialRecord &&
+                com.highlightrecorder.BuildConfig.DEBUG && settings.token.isNotBlank()
+            val decision = decideUploadTarget(
+                binding = binding,
+                configuredBase = settings.serverUrl,
+                saved = task.savedTarget(),
+                staticFallbackAllowed = staticFallback,
+                credentialRecordPresent = hasCredentialRecord,
+            )
+
+            val base: okhttp3.HttpUrl
+            val credentials: CredentialProvider
+            val folder: String
+            when (decision) {
+                is TargetGuardDecision.Block -> {
+                    // 目标未验证/已变化/站点不一致：UNRESOLVED + 原件保留 + 零 HTTP
+                    deps.repo.markUnresolved(id, decision.reason)
+                    return@withLock Result.failure()
                 }
-                // 契约 §6:40020/401=撤销/冻结/权限回收(服务端不可区分)——暂停任务+
-                // 【保留 Token】+保留原件;解冻/权限恢复后同 Token 自动恢复。
-                // 仅用户在设置页明确「解除配对」才清除凭据,此处绝不清理。
-                RetryDisposition.AUTH_SUSPECT -> {
-                    deps.repo.markRetryWait(
-                        id, attempt, null,
-                        "AUTH_SUSPECT(认证被拒,凭据已保留;若为冻结/权限回收,恢复后自动续传): ${diagnose(e)}",
-                    )
-                    Result.failure()
+                is TargetGuardDecision.AllowBinding -> {
+                    base = BaseUrlValidator.validate(decision.binding.target.base) ?: run {
+                        deps.repo.markUnresolved(id, "配对绑定的服务器地址无效；原件保留，请重新配对")
+                        return@withLock Result.failure()
+                    }
+                    credentials = decision.binding.credentials()
+                    folder = decision.binding.ingestUri
                 }
-                // 契约 §7:40004 同名冲突/40011 会话无效——弱确认流程,绝不直接判成功
-                RetryDisposition.WEAK_CONFIRM -> {
-                    handleWeakConfirm(deps, task, settings, base, paired, attempt, e)
-                }
-                RetryDisposition.RETRY -> {
-                    val delayMs = ErrorPolicy.retryDelayMillis(attempt, e.retryAfterSeconds)
-                    deps.repo.markRetryWait(id, attempt, System.currentTimeMillis() + delayMs, diagnose(e))
-                    Result.retry()
+                TargetGuardDecision.AllowStaticDebug -> {
+                    base = BaseUrlValidator.validate(settings.serverUrl) ?: run {
+                        deps.repo.markFailed(id, "服务器地址无效(仅允许 https 公网地址)")
+                        return@withLock Result.failure()
+                    }
+                    credentials = StaticTokenCredentialProvider(settings.token)
+                    folder = settings.targetFolder
                 }
             }
-        } catch (t: Throwable) {
-            // 未预期异常(磁盘/流错误等)按可重试处理,退避后继续
-            val attempt = runAttemptCount + 1
-            val delayMs = ErrorPolicy.retryDelayMillis(attempt)
-            deps.repo.markRetryWait(id, attempt, System.currentTimeMillis() + delayMs, "异常: ${t.message}")
-            Result.retry()
+
+            runCatching { setForeground(buildForegroundInfo(task.fileName)) }
+
+            try {
+                // 持锁后再标记上传中:等锁的任务保持"排队中"显示,不虚标并发(§7 单并发)
+                deps.repo.markUploading(id)
+                executeUpload(deps, task, settings, base, credentials, folder)
+            } catch (c: CancellationException) {
+                // PATCH-02 语义：取消透传（不标重试、不清凭据）；但任务已被 markUploading 置为
+                // UPLOADING，若原样透传会卡到进程重启。用 NonCancellable 先恢复 QUEUED
+                // （不改 retryCount、不动凭据），再重抛取消。
+                withContext(NonCancellable) {
+                    runCatching { deps.repo.markQueued(id) }
+                }
+                throw c
+            } catch (e: UploadException) {
+                val attempt = runAttemptCount + 1
+                when (e.disposition) {
+                    RetryDisposition.PERMANENT -> {
+                        deps.repo.markFailed(id, diagnose(e))
+                        Result.failure()
+                    }
+                    // 契约 §6:40020/401=撤销/冻结/权限回收(服务端不可区分)——暂停任务+
+                    // 【保留 Token】+保留原件;解冻/权限恢复后同 Token 自动恢复。
+                    // 仅用户在设置页明确「解除配对」才清除凭据,此处绝不清理。
+                    RetryDisposition.AUTH_SUSPECT -> {
+                        deps.repo.markRetryWait(
+                            id, attempt, null,
+                            authSuspectUserMessage(diagnose(e)),
+                        )
+                        Result.failure()
+                    }
+                    // 契约 §7:40004 同名冲突/40011 会话无效——弱确认流程,绝不直接判成功
+                    RetryDisposition.WEAK_CONFIRM -> {
+                        handleWeakConfirm(deps, task, settings, base, credentials, folder, attempt, e)
+                    }
+                    RetryDisposition.RETRY -> {
+                        val delayMs = ErrorPolicy.retryDelayMillis(attempt, e.retryAfterSeconds)
+                        deps.repo.markRetryWait(id, attempt, System.currentTimeMillis() + delayMs, diagnose(e))
+                        Result.retry()
+                    }
+                }
+            } catch (t: Throwable) {
+                // 未预期异常(磁盘/流错误等)按可重试处理,退避后继续
+                val attempt = runAttemptCount + 1
+                val delayMs = ErrorPolicy.retryDelayMillis(attempt)
+                deps.repo.markRetryWait(id, attempt, System.currentTimeMillis() + delayMs, "异常: ${t.message}")
+                Result.retry()
+            }
         }
     }
 
@@ -110,17 +163,14 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         task: UploadTaskEntity,
         settings: UploadSettings,
         base: okhttp3.HttpUrl,
-        paired: Boolean,
+        credentials: CredentialProvider,
+        folder: String,
         attempt: Int,
         cause: UploadException,
     ): Result {
         val id = task.clientUploadId
-        val credentials: CredentialProvider = if (paired) {
-            SodayoDeviceCredentialProvider(deps.tokenStore)
-        } else {
-            StaticTokenCredentialProvider(settings.token)
-        }
-        val folder = if (paired) (deps.tokenStore.ingestUri() ?: settings.targetFolder) else settings.targetFolder
+        // PATCH-APK-03：弱确认与首次上传使用同一份不可变凭据/目录快照，
+        // 不再在执行中途从 store 重读（防止分片/确认跨身份混用）。
         val listResult = CloudreveV4Uploader(base, credentials).let { up ->
             runCatching { up.listFiles(folder) }.getOrElse {
                 // 列表查询本身失败(网络/鉴权):按可重试退避,不动原件
@@ -173,7 +223,8 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         task: UploadTaskEntity,
         settings: UploadSettings,
         base: okhttp3.HttpUrl,
-        paired: Boolean,
+        credentials: CredentialProvider,
+        folder: String,
     ): Result {
         val id = task.clientUploadId
         val source = ClipChunkSource(applicationContext.contentResolver, Uri.parse(task.contentUri), task.sizeBytes)
@@ -184,14 +235,8 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             current = deps.repo.setSha256(id, sha) ?: return Result.failure()
         }
 
-        // 凭据:设备 Token 优先,未配对回退开发期静态令牌
-        val credentials: CredentialProvider = if (paired) {
-            SodayoDeviceCredentialProvider(deps.tokenStore)
-        } else {
-            StaticTokenCredentialProvider(settings.token)
-        }
-        // 上传目录:配对授予的 ingest_uri 优先(交接单:目标锁定 cloudreve://my/移动端取证)
-        val folder = if (paired) (deps.tokenStore.ingestUri() ?: settings.targetFolder) else settings.targetFolder
+        // PATCH-APK-03：凭据/目录来自本次执行期不可变快照（配对或 DEBUG 静态回退），
+        // 上传、弱确认、resolveFileId 全部使用同一 base+credentials+folder。
         val uploader = CloudreveV4Uploader(base, credentials)
         val fileId = uploader.upload(
             fileName = current.fileName,

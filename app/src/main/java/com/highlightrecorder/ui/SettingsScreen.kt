@@ -27,26 +27,46 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.highlightrecorder.data.AudioSource
 import com.highlightrecorder.data.needsMic
+import com.highlightrecorder.upload.echoedFieldText
+import com.highlightrecorder.upload.showServerUrlError
 import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, onBack: () -> Unit) {
     val settings by viewModel.settings.collectAsState()
+    val settingsError by viewModel.settingsError.collectAsState()
     val upload by uploadViewModel.settings.collectAsState()
+    val uploadError by uploadViewModel.settingsError.collectAsState()
     val pair by uploadViewModel.pairState.collectAsState()
     var pairCode by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf("") }
     var deviceName by androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableStateOf(android.os.Build.MODEL ?: "")
     }
+
+    // Dft-I12-02：DataStore 回灌的文本字段用本地草稿承接击键。聚焦期间草稿优先，
+    // 失焦丢弃草稿改显示持久化值（持久化统一 trim，属既有行为）。
+    var serverUrlDraft by rememberSaveable { mutableStateOf<String?>(null) }
+    var serverUrlFocused by remember { mutableStateOf(false) }
+    var tokenDraft by rememberSaveable { mutableStateOf<String?>(null) }
+    var tokenFocused by remember { mutableStateOf(false) }
+    var targetFolderDraft by rememberSaveable { mutableStateOf<String?>(null) }
+    var targetFolderFocused by remember { mutableStateOf(false) }
+
+    val shownServerUrl = echoedFieldText(upload.serverUrl, serverUrlDraft, serverUrlFocused)
+    val shownToken = echoedFieldText(upload.token, tokenDraft, tokenFocused)
+    val shownTargetFolder = echoedFieldText(upload.targetFolder, targetFolderDraft, targetFolderFocused)
 
     val hevcSupported = remember {
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
@@ -71,6 +91,11 @@ fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, o
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Text("设置", style = MaterialTheme.typography.headlineSmall)
+
+        // Dft-I12-03：录制设置 DataStore 读取/保存失败提示（null 不渲染）。
+        settingsError?.let {
+            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
 
         // ---- 回退时长 ----
         Section("回退时长: ${settings.rewindSeconds} 秒") {
@@ -244,6 +269,9 @@ fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, o
 
         // ---- 云端上传 ----
         Section("云端上传(Sodayo SH Drive)") {
+            uploadError?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("保存后自动上传")
@@ -259,19 +287,27 @@ fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, o
                 )
             }
             OutlinedTextField(
-                value = upload.serverUrl,
-                onValueChange = { v -> uploadViewModel.updateSettings { it.copy(serverUrl = v) } },
+                value = shownServerUrl,
+                onValueChange = { v ->
+                    serverUrlDraft = v
+                    uploadViewModel.updateSettings { it.copy(serverUrl = v) }
+                },
                 label = { Text("服务器地址") },
                 placeholder = { Text("https://drive.example.com") },
                 singleLine = true,
-                isError = upload.serverUrl.isNotEmpty() && !upload.serverUrlValid,
+                isError = showServerUrlError(shownServerUrl),
                 keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri),
                 supportingText = {
-                    if (upload.serverUrl.isNotEmpty() && !upload.serverUrlValid) {
+                    if (showServerUrlError(shownServerUrl)) {
                         Text("仅允许 https 公网地址,拒绝内网/本机地址")
                     }
                 },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { state ->
+                        serverUrlFocused = state.isFocused
+                        if (!state.isFocused) serverUrlDraft = null
+                    },
             )
 
             // ---- 设备配对(交接单 §1.1):网页端发起配对 → 10 位码输入此处 ----
@@ -327,18 +363,34 @@ fun SettingsScreen(viewModel: MainViewModel, uploadViewModel: UploadViewModel, o
                 Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
             OutlinedTextField(
-                value = upload.token,
-                onValueChange = { v -> uploadViewModel.updateSettings { it.copy(token = v) } },
+                value = shownToken,
+                onValueChange = { v ->
+                    tokenDraft = v
+                    uploadViewModel.updateSettings { it.copy(token = v) }
+                },
                 label = { Text("访问凭据(开发期备用,配对后可留空)") },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { state ->
+                        tokenFocused = state.isFocused
+                        if (!state.isFocused) tokenDraft = null
+                    },
             )
             OutlinedTextField(
-                value = upload.targetFolder,
-                onValueChange = { v -> uploadViewModel.updateSettings { it.copy(targetFolder = v) } },
+                value = shownTargetFolder,
+                onValueChange = { v ->
+                    targetFolderDraft = v
+                    uploadViewModel.updateSettings { it.copy(targetFolder = v) }
+                },
                 label = { Text("上传目标目录") },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { state ->
+                        targetFolderFocused = state.isFocused
+                        if (!state.isFocused) targetFolderDraft = null
+                    },
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("仅 Wi-Fi 上传", modifier = Modifier.weight(1f))

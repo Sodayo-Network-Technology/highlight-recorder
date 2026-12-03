@@ -25,8 +25,8 @@ object CloudreveEndpoints {
     /** 对象存储类策略的显式完成回调(本机/从机/又拍云在最后分片后自动完成,无需调用)。 */
     fun completeS3(sessionId: String) = "/api/v4/file/upload/$sessionId/complete"
 
-    /** 创建目录(目标取证目录不存在时的补救)。 */
-    const val CREATE_DIRECTORY = "/api/v4/directory"
+    /** 创建目录(目标取证目录不存在时的补救;R64 修正:服务端路由为 /api/v4/file/create)。 */
+    const val CREATE_DIRECTORY = "/api/v4/file/create"
 }
 
 /** 上传会话(由创建会话响应宽容解析;字段名做多种拼写兼容)。 */

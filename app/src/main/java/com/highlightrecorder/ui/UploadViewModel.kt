@@ -5,15 +5,21 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.highlightrecorder.upload.BaseUrlValidator
 import com.highlightrecorder.upload.Deps
+import com.highlightrecorder.upload.UploadCoordinator
 import com.highlightrecorder.upload.UploadScheduler
 import com.highlightrecorder.upload.UploadSettings
+import com.highlightrecorder.upload.UploadSettingsUpdateResult
+import com.highlightrecorder.upload.savedTarget
 import com.highlightrecorder.upload.auth.DevicePairingClient
 import com.highlightrecorder.upload.db.UploadTaskEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 
 class UploadViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -24,6 +30,10 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
 
     val settings: StateFlow<UploadSettings> = deps.settingsRepo.settings
         .stateIn(viewModelScope, SharingStarted.Lazily, UploadSettings())
+
+    /** 上传设置读取/保存错误(UI 错误色提示);null 表示当前无错误。 */
+    private val _settingsError = MutableStateFlow<String?>(null)
+    val settingsError: StateFlow<String?> = _settingsError
 
     /** 设备配对状态(交接单 §3:sdkt_ Token 存 Keystore,90 天有效,无在线轮换)。 */
     data class PairUiState(
@@ -39,6 +49,13 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         refreshPairState()
+        viewModelScope.launch {
+            // 读取失败会让 settings fail-closed 为默认值;这里把原因暴露给 UI,
+            // 避免与「用户主动关闭上传」混淆。
+            deps.settingsRepo.readErrors.collect {
+                _settingsError.value = SETTINGS_READ_ERROR
+            }
+        }
     }
 
     fun refreshPairState() {
@@ -64,8 +81,20 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
                     ?: throw com.highlightrecorder.upload.auth.PairingException("请先填写有效的服务器地址(https 公网)")
                 val client = DevicePairingClient(base)
                 val result = client.exchange(code, name)
-                deps.tokenStore.save(result.token, result.deviceId, result.ingestUri, result.expiresAtMs)
+                // PATCH-APK-03：token 与「本次已验证的 base + 目标身份」同批落盘
+                deps.tokenStore.save(
+                    token = result.token,
+                    deviceId = result.deviceId,
+                    ingestUri = result.ingestUri,
+                    expiresAtMs = result.expiresAtMs,
+                    pairBase = base.toString(),
+                    ingestTargetId = result.ingestTargetId,
+                    ingestTargetLabel = result.ingestTargetLabel,
+                )
                 refreshPairState()
+                // 配对成功立即恢复认证暂停/排队任务,不等下次 App 启动的 reconcile
+                // (兑现队列文案"重新配对成功后会自动继续上传")
+                UploadCoordinator.resumeAfterAuthRestored(getApplication())
                 _pairState.value = _pairState.value.copy(busy = false)
             } catch (e: Exception) {
                 _pairState.value = _pairState.value.copy(busy = false, error = e.message ?: "配对失败")
@@ -80,23 +109,102 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun updateSettings(transform: (UploadSettings) -> UploadSettings) {
-        viewModelScope.launch { deps.settingsRepo.update(transform) }
+        viewModelScope.launch {
+            try {
+                val old = deps.settingsRepo.snapshot()
+                when (val result = deps.settingsRepo.update(transform)) {
+                    is UploadSettingsUpdateResult.Failure -> {
+                        // 写入失败不半应用;错误展示给 UI,下一次成功保存时清除。
+                        _settingsError.value = SETTINGS_SAVE_ERROR
+                        return@launch
+                    }
+                    UploadSettingsUpdateResult.Success -> _settingsError.value = null
+                }
+                val next = deps.settingsRepo.snapshot()
+                // WorkManager 约束在入队时固定:wifiOnly 变化需对 pending 任务重新入队,
+                // 否则已排队任务一直沿用旧约束(如切"仅 Wi-Fi"后仍走流量/反之傻等 Wi-Fi)
+                if (old.wifiOnly != next.wifiOnly) {
+                    UploadCoordinator.onWifiOnlyChanged(getApplication(), next.wifiOnly)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 兜底:任何未预期异常都不得逃逸 viewModelScope(否则 → 主线程崩溃)
+                _settingsError.value = SETTINGS_SAVE_ERROR
+            }
+        }
     }
 
-    /** 手动重试:重置状态后重新入队(服务端幂等键不变)。 */
+    /** 当前配对的可信目标（未配对/旧配对缺身份 = null）。UI 用于展示改投目标。 */
+    fun currentTarget(): com.highlightrecorder.upload.UploadTarget? =
+        deps.tokenStore.uploadSnapshot()?.target
+
+    /** 改投提示（单项确认结果；null=无）。 */
+    private val _retargetNotice = MutableStateFlow<String?>(null)
+    val retargetNotice: StateFlow<String?> = _retargetNotice
+
+    fun clearRetargetNotice() { _retargetNotice.value = null }
+
+    /**
+     * PATCH-APK-03b：单项确认改投。UI 把弹窗当时**冻结**的旧/新目标传进来，
+     * 在 uploadMutex 内重读任务与当前绑定后校验：绑定已变、任务被其他路径
+     * 改动、上传中/已完成一律拒绝——绝不把用户看到的目标替换成更新绑定。
+     */
+    fun retarget(id: String, expectedOld: com.highlightrecorder.upload.UploadTarget?, confirmedNew: com.highlightrecorder.upload.UploadTarget) {
+        viewModelScope.launch {
+            val ok = deps.uploadMutex.withLock {
+                val task = deps.repo.byId(id) ?: return@withLock false
+                val actualOld = task.savedTarget()
+                val cur = deps.tokenStore.uploadSnapshot()?.target
+                if (!com.highlightrecorder.upload.canRetarget(
+                        taskState = task.state,
+                        expectedOld = expectedOld,
+                        actualOld = actualOld,
+                        confirmedNew = confirmedNew,
+                        currentTarget = cur,
+                    )
+                ) {
+                    return@withLock false
+                }
+                deps.repo.retarget(id, confirmedNew)
+            }
+            if (ok) {
+                UploadScheduler.enqueue(getApplication(), id, deps.settingsRepo.snapshot().wifiOnly)
+                _retargetNotice.value = "已按确认目标重新入队"
+            } else {
+                _retargetNotice.value = "任务或绑定已变化，未改投；请刷新后重新确认"
+            }
+        }
+    }
+
+    /** 手动重试:重置状态后重新入队(服务端幂等键不变)。
+     *  PATCH-APK-03b：上传中/已完成不得被重试路径回退。 */
     fun retry(id: String) {
         viewModelScope.launch {
+            val task = deps.repo.byId(id) ?: return@launch
+            if (task.state == UploadTaskEntity.STATE_UPLOADING ||
+                task.state == UploadTaskEntity.STATE_DONE
+            ) {
+                return@launch
+            }
             deps.repo.resetForRetry(id)
             UploadScheduler.enqueue(getApplication(), id, deps.settingsRepo.snapshot().wifiOnly)
         }
     }
 
-    /** 清除任务记录(只删记录,不动本地文件)。 */
+    /** 清除任务记录(只删记录,不动本地文件)。上传中的任务拒绝删除（避免与 worker 竞争）。 */
     fun remove(id: String) {
-        viewModelScope.launch { deps.repo.delete(id) }
+        viewModelScope.launch {
+            val task = deps.repo.byId(id) ?: return@launch
+            if (task.state == UploadTaskEntity.STATE_UPLOADING) return@launch
+            deps.repo.delete(id)
+        }
     }
 
     companion object {
+        private const val SETTINGS_SAVE_ERROR = "设置未能保存：存储不可写，请检查手机存储空间后重试"
+        private const val SETTINGS_READ_ERROR = "设置读取失败：存储不可用，已回退默认配置"
+
         fun stateLabel(state: String): String = when (state) {
             UploadTaskEntity.STATE_QUEUED -> "排队中"
             UploadTaskEntity.STATE_UPLOADING -> "上传中"

@@ -4,6 +4,8 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.highlightrecorder.upload.PairedUploadSnapshot
+import com.highlightrecorder.upload.UploadTarget
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -20,7 +22,9 @@ class DeviceTokenStore(context: Context) {
         .getSharedPreferences("device_pairing", Context.MODE_PRIVATE)
 
     /** 解密失败/未配对返回 null(调用方视为未配对)。 */
-    fun token(): String? = runCatching {
+    fun token(): String? = synchronized(PAIR_LOCK) { tokenLocked() }
+
+    private fun tokenLocked(): String? = runCatching {
         val ct = prefs.getString(KEY_TOKEN_CT, null) ?: return null
         val raw = Base64.decode(ct, Base64.NO_WRAP)
         val cipher = Cipher.getInstance(TRANSFORM)
@@ -28,7 +32,20 @@ class DeviceTokenStore(context: Context) {
         String(cipher.doFinal(raw, GCM_IV_LEN, raw.size - GCM_IV_LEN))
     }.getOrNull()
 
-    fun save(token: String, deviceId: Long, ingestUri: String?, expiresAtMs: Long) {
+    /**
+     * PATCH-APK-03：token 与「配对时已验证的 base + 服务端 ingest_target_id」
+     * 在同一个 prefs.edit() 批次提交（同一锁内），避免并发配对出现
+     * token 与 target 不匹配的中间态。base/id 缺失 = 未知目标（不用当前设置补）。
+     */
+    fun save(
+        token: String,
+        deviceId: Long,
+        ingestUri: String?,
+        expiresAtMs: Long,
+        pairBase: String? = null,
+        ingestTargetId: String? = null,
+        ingestTargetLabel: String? = null,
+    ) = synchronized(PAIR_LOCK) {
         val cipher = Cipher.getInstance(TRANSFORM)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
         val ct = cipher.iv + cipher.doFinal(token.toByteArray())
@@ -38,12 +55,42 @@ class DeviceTokenStore(context: Context) {
             .putString(KEY_INGEST_URI, ingestUri)
             .putLong(KEY_EXPIRES_AT, expiresAtMs)
             .putLong(KEY_PAIRED_AT, System.currentTimeMillis())
+            .putString(KEY_PAIR_BASE, pairBase)
+            .putString(KEY_INGEST_TARGET_ID, ingestTargetId)
+            .putString(KEY_INGEST_TARGET_LABEL, ingestTargetLabel)
             .apply()
+        Unit
     }
 
-    fun clear() = prefs.edit().clear().apply()
+    fun clear() = synchronized(PAIR_LOCK) {
+        prefs.edit().clear().apply()
+        Unit
+    }
+
+    /**
+     * 一次读取「不可变配对快照」（token/base/target/uri/deviceId 同锁同批）。
+     * 旧数据缺 base 或 target id → null（调用方按「未验证目标」处理），
+     * 绝不用 settings 当前值补成可信身份。
+     */
+    fun uploadSnapshot(): PairedUploadSnapshot? = synchronized(PAIR_LOCK) {
+        val t = tokenLocked() ?: return@synchronized null
+        val b = prefs.getString(KEY_PAIR_BASE, null) ?: return@synchronized null
+        val id = prefs.getString(KEY_INGEST_TARGET_ID, null) ?: return@synchronized null
+        val uri = prefs.getString(KEY_INGEST_URI, null) ?: return@synchronized null
+        val target = UploadTarget(b, id, prefs.getString(KEY_INGEST_TARGET_LABEL, null))
+        PairedUploadSnapshot(target, uri, t, deviceId()).takeIf { it.usable() }
+    }
 
     fun isPaired(): Boolean = token() != null
+
+    /**
+     * PATCH-APK-03b：是否存在任何配对凭据记录（含旧 token/解密失败/缺身份字段）。
+     * 用途：区分「从未配对」与「曾配对但快照不可用」——后者禁止开发静态令牌旁路。
+     */
+    fun hasCredentialRecord(): Boolean = synchronized(PAIR_LOCK) {
+        prefs.contains(KEY_TOKEN_CT) || prefs.contains(KEY_DEVICE_ID) ||
+            prefs.contains(KEY_PAIR_BASE) || prefs.contains(KEY_INGEST_TARGET_ID)
+    }
 
     fun deviceId(): Long = prefs.getLong(KEY_DEVICE_ID, -1L)
 
@@ -72,6 +119,8 @@ class DeviceTokenStore(context: Context) {
     }
 
     companion object {
+        /** 同一 store 实例/多实例间的配对写入/读取互斥（进程内）。 */
+        private val PAIR_LOCK = Any()
         private const val KEY_ALIAS = "sodayo_device_token"
         private const val TRANSFORM = "AES/GCM/NoPadding"
         private const val GCM_IV_LEN = 12
@@ -80,5 +129,8 @@ class DeviceTokenStore(context: Context) {
         private const val KEY_INGEST_URI = "ingest_uri"
         private const val KEY_EXPIRES_AT = "expires_at"
         private const val KEY_PAIRED_AT = "paired_at"
+        private const val KEY_PAIR_BASE = "pair_base"
+        private const val KEY_INGEST_TARGET_ID = "ingest_target_id"
+        private const val KEY_INGEST_TARGET_LABEL = "ingest_target_label"
     }
 }

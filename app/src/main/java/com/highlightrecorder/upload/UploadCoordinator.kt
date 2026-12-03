@@ -29,9 +29,17 @@ object UploadCoordinator {
                 val deps = Deps.get(app)
                 val settings = deps.settingsRepo.snapshot()
                 if (!settings.enabled) return@launch
-                val paired = deps.tokenStore.isPaired()
-                if (!settings.serverUrlValid || (!paired && settings.token.isBlank())) {
-                    FileLogger.log(TAG, "上传已启用但服务器未配置/未配对,跳过自动上传")
+                // PATCH-APK-03：异步哈希/入库前先取一次不可变配对快照；
+                // 任务目标与 upload_id 的 deviceId 都来自同一快照。
+                val binding = deps.tokenStore.uploadSnapshot()
+                val paired = binding != null
+                // 开发静态令牌回退：仅 DEBUG + 未配对（release 不放行）
+                val hasCredentialRecord = deps.tokenStore.hasCredentialRecord()
+                val staticFallback = !paired && !hasCredentialRecord &&
+                    com.highlightrecorder.BuildConfig.DEBUG && settings.token.isNotBlank()
+                val trusted = paired || (staticFallback && settings.serverUrlValid)
+                if (paired && !settings.serverUrlValid) {
+                    FileLogger.log(TAG, "配对绑定的服务器地址无效,跳过自动上传")
                     return@launch
                 }
                 val name = displayName(app, clipUri)
@@ -46,7 +54,9 @@ object UploadCoordinator {
                     app.contentResolver, clipUri, sizeBytes,
                 )
                 val sha256 = runCatching { sha256Of(source, sizeBytes) }.getOrNull()
-                val uploadId = if (sha256 != null) {
+                val uploadId = if (sha256 != null && binding != null) {
+                    UploadIds.stableUploadId(binding.deviceId, sha256, now)
+                } else if (sha256 != null) {
                     UploadIds.stableUploadId(deps.tokenStore.deviceId(), sha256, now)
                 } else {
                     UUID.randomUUID().toString() // 哈希失败兜底:随机 id,Worker 内补算 sha256
@@ -63,12 +73,24 @@ object UploadCoordinator {
                     sha256 = sha256,
                     recordedAt = now,
                     durationMs = durationMs,
+                    // PATCH-APK-03：保存入队时刻的目标快照（legacy/静态回退=null）
+                    targetBase = binding?.target?.base,
+                    targetId = binding?.target?.id,
+                    targetLabel = binding?.target?.label,
+                    state = if (trusted) UploadTaskEntity.STATE_QUEUED else UploadTaskEntity.STATE_UNRESOLVED,
+                    lastError = if (trusted) null else
+                        "上传目标未验证（未配对或旧配对缺少服务端目标身份）；原片已保存，请重新配对后在队列逐项确认",
                     createdAt = now,
                     updatedAt = now,
                 )
                 deps.repo.insert(entity) // 1. 先入库(事务事实来源)
-                UploadScheduler.enqueue(app, entity.clientUploadId, settings.wifiOnly) // 2. 后入队
-                FileLogger.log(TAG, "已排队上传: ${entity.fileName}")
+                if (trusted) {
+                    UploadScheduler.enqueue(app, entity.clientUploadId, settings.wifiOnly) // 2. 后入队
+                    FileLogger.log(TAG, "已排队上传: ${entity.fileName}")
+                } else {
+                    // 无可信目标：任务以 UNRESOLVED 可见保留，绝不自动调度
+                    FileLogger.log(TAG, "无可信上传目标,已保存为待确认任务: ${entity.fileName}")
+                }
             }.onFailure { FileLogger.log(TAG, "onClipSaved failed", it) }
         }
     }
@@ -80,12 +102,47 @@ object UploadCoordinator {
                 val app = context.applicationContext
                 val deps = Deps.get(app)
                 deps.repo.resetStuck()
-                val settings = deps.settingsRepo.snapshot()
-                if (!settings.configured) return@launch
-                deps.repo.pending().forEach {
-                    UploadScheduler.enqueue(app, it.clientUploadId, settings.wifiOnly)
-                }
+                enqueuePending(app)
             }.onFailure { FileLogger.log(TAG, "reconcile failed", it) }
+        }
+    }
+
+    /**
+     * 配对成功后立即恢复队列:把认证暂停(RETRY_WAIT+nextRetryAt=null)/排队中的
+     * 任务按当前设置重新入队,不再等下次 App 启动的 reconcile(重新配对是用户
+     * 当场完成的动作,当场恢复才兑现"配对成功后自动续传"的文案承诺)。
+     */
+    fun resumeAfterAuthRestored(context: Context) {
+        scope.launch {
+            runCatching { enqueuePending(context.applicationContext) }
+                .onFailure { FileLogger.log(TAG, "resumeAfterAuthRestored failed", it) }
+        }
+    }
+
+    /**
+     * wifiOnly 切换后按新网络约束对全部 pending 任务重新入队:WorkManager 的
+     * constraint 在入队时固定(UploadScheduler),DataStore 变更不会传播到已排队的
+     * work。pending 只含 QUEUED/RETRY_WAIT(REPLACE 策略不会打断进行中的 UPLOADING)。
+     */
+    fun onWifiOnlyChanged(context: Context, wifiOnly: Boolean) {
+        scope.launch {
+            runCatching { enqueuePending(context.applicationContext, wifiOnly) }
+                .onFailure { FileLogger.log(TAG, "onWifiOnlyChanged failed", it) }
+        }
+    }
+
+    /**
+     * 按判据 [UploadSettings.canAutoQueue] 把全部 pending 任务重新入队。
+     * 旧实现用 settings.configured(静态令牌判据)做守卫,纯配对设备
+     * (生产正路,静态令牌为空)被判为未配置,任务连启动恢复也会被跳过。
+     */
+    private suspend fun enqueuePending(app: Context, wifiOnly: Boolean? = null) {
+        val deps = Deps.get(app)
+        val settings = deps.settingsRepo.snapshot()
+        val paired = deps.tokenStore.isPaired()
+        if (!settings.canAutoQueue(paired)) return
+        deps.repo.pending().forEach {
+            UploadScheduler.enqueue(app, it.clientUploadId, wifiOnly ?: settings.wifiOnly)
         }
     }
 

@@ -12,6 +12,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -42,6 +44,13 @@ data class UploadTaskEntity(
     val retryCount: Int = 0,
     val nextRetryAt: Long? = null,
     val lastError: String? = null,
+    /**
+     * PATCH-APK-03：入队时刻的服务端可信目标快照（base + ingest_target_id）。
+     * legacy 任务列为 null = 未知目标（不得用当前 settings 补成可信）。
+     */
+    val targetBase: String? = null,
+    val targetId: String? = null,
+    val targetLabel: String? = null,
     val createdAt: Long,
     val updatedAt: Long,
 ) {
@@ -82,6 +91,18 @@ interface UploadTaskDao {
     @Query("UPDATE upload_tasks SET state = 'QUEUED' WHERE state = 'UPLOADING'")
     suspend fun resetStuck()
 
+    /**
+     * PATCH-APK-03：单项改投（CAS）——仅当任务不在 UPLOADING/DONE 时更新目标
+     * 快照并把状态置回 QUEUED；返回 1=成功，0=状态冲突（拒绝与 worker 竞争）。
+     */
+    @Query(
+        "UPDATE upload_tasks SET targetBase = :base, targetId = :targetId, targetLabel = :label, " +
+            "state = 'QUEUED', retryCount = 0, nextRetryAt = NULL, lastError = NULL, " +
+            "uploadedBytes = 0, uploadedParts = 0, updatedAt = :now " +
+            "WHERE clientUploadId = :id AND state NOT IN ('UPLOADING','DONE')",
+    )
+    suspend fun retarget(id: String, base: String, targetId: String, label: String?, now: Long): Int
+
     @Query("DELETE FROM upload_tasks WHERE clientUploadId = :id")
     suspend fun delete(id: String)
 
@@ -93,12 +114,24 @@ interface UploadTaskDao {
     }
 }
 
-@Database(entities = [UploadTaskEntity::class], version = 1, exportSchema = false)
+@Database(entities = [UploadTaskEntity::class], version = 2, exportSchema = false)
 abstract class UploadDatabase : RoomDatabase() {
 
     abstract fun dao(): UploadTaskDao
 
     companion object {
+        /**
+         * PATCH-APK-03：v1→v2 无损迁移（仅加可空列，不 destructive、不改旧行）。
+         * 旧任务 target 保持 null = 未知目标，由 Worker 守卫阻断自动续传。
+         */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE upload_tasks ADD COLUMN targetBase TEXT")
+                db.execSQL("ALTER TABLE upload_tasks ADD COLUMN targetId TEXT")
+                db.execSQL("ALTER TABLE upload_tasks ADD COLUMN targetLabel TEXT")
+            }
+        }
+
         @Volatile
         private var instance: UploadDatabase? = null
 
@@ -107,7 +140,10 @@ abstract class UploadDatabase : RoomDatabase() {
                 context.applicationContext,
                 UploadDatabase::class.java,
                 "upload_tasks.db",
-            ).build().also { instance = it }
+            )
+                .addMigrations(MIGRATION_1_2)
+                .build()
+                .also { instance = it }
         }
     }
 }

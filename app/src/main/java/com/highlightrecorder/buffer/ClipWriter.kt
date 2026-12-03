@@ -22,6 +22,9 @@ object ClipWriter {
     private const val TAG = "ClipWriter"
     const val SUB_DIR = "高光回录"
 
+    /** 保存失败的用户可读异常（服务层直接展示 message；技术细节留在 cause）。 */
+    class ClipWriteException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
     class Result(
         val uri: Uri,
         val durationMs: Long,
@@ -43,35 +46,64 @@ object ClipWriter {
 
         val name = "高光_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
 
+        // R42：先做空间守卫——存储不足时给出可操作中文提示，不让英文系统异常
+        // （No space left on device / MediaStore insert failed）直接进通知栏。
+        val payloadBytes = video.sumOf { it.sizeBytes.toLong() } + audio.sumOf { it.size.toLong() }
+        val available = runCatching {
+            android.os.StatFs(Environment.getExternalStorageDirectory().absolutePath).availableBytes
+        }.getOrDefault(-1L)
+        SaveSpaceGuard.shortfallMessage(SaveSpaceGuard.requiredBytes(payloadBytes), available)
+            ?.let { throw ClipWriteException(it) }
+
         // 目标:API 29+ 走 MediaStore(PENDING),26-28 写公共目录
         var legacyFile: File? = null
         var pendingUri: Uri? = null
         val muxer: MediaMuxer
 
-        if (Build.VERSION.SDK_INT >= 29) {
-            val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, name)
-                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$SUB_DIR")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$SUB_DIR")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val uri = runCatching {
+                    context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                }.getOrElse {
+                    throw ClipWriteException("无法创建相册文件（存储空间不足或系统存储异常），请清理空间后重试。", it)
+                } ?: throw ClipWriteException("无法创建相册文件（存储空间不足或系统存储异常），请清理空间后重试。")
+                pendingUri = uri
+                val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "w") }
+                    .getOrElse {
+                        throw ClipWriteException("无法写入相册文件（存储空间不足或系统存储异常），请清理空间后重试。", it)
+                    } ?: throw ClipWriteException("无法写入相册文件（存储空间不足或系统存储异常），请清理空间后重试。")
+                muxer = runCatching {
+                    MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                }.getOrElse {
+                    throw ClipWriteException("无法初始化 MP4 封装器（系统编码组件异常），请重启 App 后重试。", it)
+                }
+                pfd.close()
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                    SUB_DIR,
+                ).apply { mkdirs() }
+                val file = File(dir, name)
+                legacyFile = file
+                muxer = runCatching {
+                    MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                }.getOrElse {
+                    throw ClipWriteException("无法创建视频文件（存储空间不足或目录不可写），请清理空间后重试。", it)
+                }
             }
-            val uri = context.contentResolver.insert(
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values,
-            ) ?: error("MediaStore insert failed")
-            pendingUri = uri
-            val pfd = context.contentResolver.openFileDescriptor(uri, "w")
-                ?: error("open fd failed")
-            muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            pfd.close()
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                SUB_DIR,
-            ).apply { mkdirs() }
-            val file = File(dir, name)
-            legacyFile = file
-            muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        } catch (t: ClipWriteException) {
+            runCatching {
+                pendingUri?.let { context.contentResolver.delete(it, null, null) }
+                legacyFile?.delete()
+            }
+            throw t
         }
 
         var ok = false
@@ -124,6 +156,12 @@ object ClipWriter {
             val uri = Uri.fromFile(file)
             Log.i(TAG, "clip saved: $file ${durationMs}ms")
             return Result(uri, durationMs, file.length())
+        } catch (t: ClipWriteException) {
+            throw t
+        } catch (t: Throwable) {
+            // 写入阶段（MediaMuxer/MediaStore）异常统一转可读文案；ENOSPC 识别
+            // 后提示清理空间，其余保留类型+明细供支持排障。
+            throw ClipWriteException(SaveSpaceGuard.writeFailureMessage(t), t)
         } finally {
             try {
                 muxer.release()

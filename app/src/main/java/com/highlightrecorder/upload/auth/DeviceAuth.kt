@@ -48,6 +48,9 @@ data class PairingResult(
     val expiresAtMs: Long,
     val ingestUri: String?,
     val scope: String?,
+    /** PATCH-APK-03：服务端签发的稳定目标身份（旧服务端/未绑定岗位设备=null）。 */
+    val ingestTargetId: String? = null,
+    val ingestTargetLabel: String? = null,
 )
 
 /** 异常类型标记:401/403 等鉴权类失败,UI 直接展示 message。 */
@@ -111,6 +114,8 @@ class DevicePairingClient(
                 expiresAtMs = System.currentTimeMillis() + expiresIn * 1000,
                 ingestUri = data.string("ingest_uri"),
                 scope = data.string("scope"),
+                ingestTargetId = data.string("ingest_target_id"),
+                ingestTargetLabel = data.string("ingest_target_label"),
             )
         }
     }

@@ -133,7 +133,14 @@ class RecordingService : Service() {
                 @Suppress("DEPRECATION")
                 val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
                 if (data == null) {
-                    fail("缺少 MediaProjection 授权数据")
+                    // R42：进程被杀后系统补发的重建 intent 没有授权数据（旧
+                    // START_STICKY 路径）。MediaProjection 不能跨进程恢复，且
+                    // startForegroundService 后不调 startForeground 会被系统判
+                    // 超时崩溃——先以前台身份收尾再停止，不留悬空服务。
+                    startForegroundWithType(false)
+                    fail("缺少 MediaProjection 授权数据,请重新开始录制")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
                 } else {
                     startRecording(resultCode, data)
                 }
@@ -141,9 +148,18 @@ class RecordingService : Service() {
             ACTION_STOP -> stopRecording()
             ACTION_SAVE -> saveClip()
             ACTION_REFRESH_OVERLAY -> refreshOverlay()
-            else -> Log.w(TAG, "unknown action: ${intent?.action}")
+            else -> {
+                Log.w(TAG, "unknown/null action: ${intent?.action}")
+                if (intent?.action == null) {
+                    // 系统重建的裸服务：没有投影授权，无法恢复录制。直接停止，
+                    // 避免无前台通知的进程被系统当作前台服务超时处理。
+                    stopSelf()
+                }
+            }
         }
-        return START_STICKY
+        // 录制强依赖每次会话的 MediaProjection 授权，进程重建无法自愈；
+        // START_STICKY 只会带来“无授权空服务”的重启循环。
+        return START_NOT_STICKY
     }
 
     private fun startRecording(resultCode: Int, data: Intent) {
@@ -151,7 +167,20 @@ class RecordingService : Service() {
             Log.w(TAG, "already recording")
             return
         }
-        val settings = SettingsHolder.current
+        val rawSettings = SettingsHolder.current
+        // R42：麦克风权限可能在保存后被系统回收（或换机恢复设置）。AudioSource
+        // 需要 MIC 但无 RECORD_AUDIO 时，Android 14+ 以 microphone 前台类型
+        // startForeground 会直接 SecurityException，导致整场录制起不来。
+        // 这里降级为内部音频并保留可见提示，而不是让用户面对一个启动失败。
+        val micGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        val micFallback = rawSettings.audioSource.needsMic() && !micGranted
+        val settings = if (micFallback) {
+            FileLogger.log(TAG, "RECORD_AUDIO missing; fallback INTERNAL audio")
+            rawSettings.copy(audioSource = com.highlightrecorder.data.AudioSource.INTERNAL)
+        } else {
+            rawSettings
+        }
         // 分阶段打标:部分机型框架层异常 message 为 null,
         // 带阶段 + 异常类型才能从用户反馈定位问题
         var stage = "前台服务启动"
@@ -220,6 +249,9 @@ class RecordingService : Service() {
                 }
             }
             FileLogger.log(TAG, "recording started, rewind=${settings.rewindSeconds}s")
+            if (micFallback) {
+                updateNotification("麦克风权限缺失,已改用内部音频录制(可在设置页授权后重开)")
+            }
         } catch (t: Throwable) {
             FileLogger.log(TAG, "start failed at stage=$stage", t)
             cleanup()
@@ -288,7 +320,19 @@ class RecordingService : Service() {
                 updateNotification("已保存 %.1f 秒高光".format(result.durationMs / 1000f))
             } catch (t: Throwable) {
                 Log.e(TAG, "save failed", t)
-                updateNotification("保存失败: ${t.message}")
+                // R42：存储不足等失败给可操作中文提示；不只写通知栏，同时 Toast，
+                // 避免用户在全屏游戏里错过保存失败。
+                val msg = if (t is ClipWriter.ClipWriteException) {
+                    t.message ?: "保存失败,请重试"
+                } else {
+                    "保存失败: ${t.message ?: t.javaClass.simpleName}"
+                }
+                updateNotification(msg)
+                scope.launch(Dispatchers.Main) {
+                    android.widget.Toast.makeText(
+                        this@RecordingService, msg, android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                }
             } finally {
                 if (pipeline != null) state.value = State.Recording
             }
