@@ -37,6 +37,12 @@ class AudioCaptureEncoder(
         private const val CHANNELS = 2
         private const val BITRATE = 128_000
         private const val MIME = "audio/mp4a-latm"
+        /**
+         * 硬件锚点与采样计数允许的最大偏差。超出即视为 framePosition 重置/时间基
+         * 异常,退回采样计数(现场实测锚点异常会把音轨整体推前约 24.6s)。
+         * 阈值同时守住剪辑「音频起点≈0」的 0.3s 验收线。
+         */
+        private const val MAX_ANCHOR_DEVIATION_US = 200_000L
     }
 
     interface Listener {
@@ -115,6 +121,7 @@ class AudioCaptureEncoder(
         val baseUs = System.nanoTime() / 1000
         var framesRead = 0L
         var lastPtsUs = Long.MIN_VALUE
+        var lastAnchorWarnUs = 0L
         val hwTs = android.media.AudioTimestamp()
         val info = MediaCodec.BufferInfo()
         try {
@@ -152,16 +159,33 @@ class AudioCaptureEncoder(
                         val bytes = readPrimary(primary, buf, mixBuf)
                         if (bytes > 0) {
                             secondary?.let { mixSecondary(it, buf, bytes, mixBuf) }
-                            // PTS:优先用硬件锚点反推(等于真实墙钟),锚点不可用时退化为采样计数
-                            var pts = if (anchorFrames >= 0) {
-                                anchorNanoUs - (anchorFrames - framesRead) * 1_000_000L / SAMPLE_RATE
-                            } else {
-                                baseUs + framesRead * 1_000_000L / SAMPLE_RATE
+                            val framesAdded = bytes / 2 / CHANNELS
+                            val expectedDeltaUs = framesAdded * 1_000_000L / SAMPLE_RATE
+                            // PTS:采样计数与视频共用同一个单调时基;硬件锚点仅用于
+                            // 校正(等于真实墙钟),但必须在与采样计数一致的范围内。
+                            // 锚点异常时退回采样计数,避免音轨整体跳变/漂移到未来。
+                            val samplePts = baseUs + framesRead * 1_000_000L / SAMPLE_RATE
+                            var pts = samplePts
+                            if (anchorFrames >= 0) {
+                                val pending = anchorFrames - framesRead
+                                val anchorPts =
+                                    anchorNanoUs - pending * 1_000_000L / SAMPLE_RATE
+                                if (kotlin.math.abs(anchorPts - samplePts) <= MAX_ANCHOR_DEVIATION_US) {
+                                    pts = anchorPts
+                                } else if (System.nanoTime() / 1000 - lastAnchorWarnUs > 5_000_000L) {
+                                    lastAnchorWarnUs = System.nanoTime() / 1000
+                                    FileLogger.log(
+                                        TAG,
+                                        "audio anchor rejected: pending=$pending " +
+                                            "anchor=${anchorPts / 1000}ms sample=${samplePts / 1000}ms",
+                                    )
+                                }
                             }
-                            framesRead += bytes / 2 / CHANNELS
-                            // 锚点切换瞬间可能产生微小回跳,强制单调递增(muxer 要求)
+                            framesRead += framesAdded
+                            // 锚点切换瞬间可能产生回跳:按本包帧数推进时间轴,
+                            // 不能只 +1us(那会把回跳期间的内容压缩成零时长)。
                             if (lastPtsUs != Long.MIN_VALUE && pts <= lastPtsUs) {
-                                pts = lastPtsUs + 1
+                                pts = lastPtsUs + expectedDeltaUs.coerceAtLeast(1L)
                             }
                             lastPtsUs = pts
                             codec.queueInputBuffer(inIdx, 0, bytes, pts, 0)

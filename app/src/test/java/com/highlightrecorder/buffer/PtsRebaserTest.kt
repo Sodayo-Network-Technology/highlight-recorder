@@ -52,6 +52,39 @@ class PtsRebaserTest {
     }
 
     @Test
+    fun `音频以视频末帧为上界截断不越过容器尾部`() {
+        // 视频 5s..7s;音频环形缓冲仍持有 4.5s..20s(容量大于剪辑窗口时的典型现场)
+        val audio = (0 until 800).map {
+            EncodedPacket(ByteArray(10), 4_500_000L + it * 23_220L)
+        }
+        val rebased = PtsRebaser.rebaseAudio(audio, makeSegments())
+        assertTrue(rebased.isNotEmpty())
+        // 末帧 PTS + 末帧显示时长之后再无音频,容器不会被音轨拉长
+        val videoLastPts = 5_000_000L + 1_000_000L + 29 * 33_333L
+        assertTrue(rebased.last().ptsUs <= videoLastPts - 5_000_000L + 33_333L + 1)
+        // 截断发生在尾部,视频末帧之前的音频必须保留
+        assertTrue(rebased.last().ptsUs >= videoLastPts - 5_000_000L)
+    }
+
+    @Test
+    fun `音频可保留到视频末帧显示结束`() {
+        // VFR 尾帧:最后一帧间隔 1.012s,MediaMuxer 会以该间隔作为末帧显示时长;
+        // 音频应保留到这段显示时间结束,而不是在末帧 PTS 处硬切。
+        val seg = VideoSegment(0L)
+        seg.append(EncodedPacket(ByteArray(10), 0L, isKeyFrame = true))
+        seg.append(EncodedPacket(ByteArray(10), 1_000_000L))
+        seg.append(EncodedPacket(ByteArray(10), 2_012_000L))
+        val audio = (0 until 300).map {
+            EncodedPacket(ByteArray(10), it * 23_220L)
+        }
+        val rebased = PtsRebaser.rebaseAudio(audio, listOf(seg))
+        assertTrue(rebased.isNotEmpty())
+        // 2.012s + 1.012s = 3.024s 内保留,之后截断
+        assertTrue(rebased.last().ptsUs >= 2_500_000L)
+        assertTrue(rebased.last().ptsUs <= 3_024_000L + 23_220L)
+    }
+
+    @Test
     fun `重定基丢弃首个关键帧之前的包(强制切段安全网)`() {
         // 第一个分片以非关键帧开头(强制切段产生),第二个分片正常
         val bad = VideoSegment(1_000_000L)
