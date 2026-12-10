@@ -1,6 +1,8 @@
 package com.highlightrecorder.capture
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -57,5 +59,60 @@ class PcmMixerTest {
         val n = PcmMixer.mixStereoInto(dst, src, 4, 8)
         assertEquals(4, n)
         assertEquals(listOf(11, 22, 3, 4), shorts(dst, 4))
+    }
+
+    // ---- I-12:看门狗保留缓冲恢复的决策逻辑回归 ----
+
+    @Test
+    fun `看门狗退避间隔按连续失败次数翻倍且封顶60秒`() {
+        assertEquals(10_000L, WatchdogPolicy.backoffDelayMs(0))
+        assertEquals(20_000L, WatchdogPolicy.backoffDelayMs(1))
+        assertEquals(40_000L, WatchdogPolicy.backoffDelayMs(2))
+        assertEquals(60_000L, WatchdogPolicy.backoffDelayMs(3))
+        assertEquals(60_000L, WatchdogPolicy.backoffDelayMs(7))
+        assertEquals(10_000L, WatchdogPolicy.backoffDelayMs(-1))
+    }
+
+    @Test
+    fun `看门狗csd一致时判定兼容不清缓冲`() {
+        val p0 = byteArrayOf(1, 2, 3)
+        val p1 = byteArrayOf(4, 5)
+        val n0 = byteArrayOf(1, 2, 3)
+        val n1 = byteArrayOf(4, 5)
+        assertTrue(WatchdogPolicy.csdCompatible(p0, p1, n0, n1))
+        assertTrue(WatchdogPolicy.csdCompatible(null, null, null, null))
+    }
+
+    @Test
+    fun `看门狗csd变化或单侧缺失时判定不兼容清缓冲`() {
+        val p0 = byteArrayOf(1, 2, 3)
+        val p1 = byteArrayOf(4, 5)
+        val n0 = byteArrayOf(1, 2, 9)
+        val n1 = byteArrayOf(4, 5)
+        assertFalse("csd-0 内容不同", WatchdogPolicy.csdCompatible(p0, p1, n0, n1))
+        assertFalse("新编码器缺 csd-1", WatchdogPolicy.csdCompatible(p0, p1, n0, null))
+        assertFalse("重启前无 format 记录,新编码器有 csd", WatchdogPolicy.csdCompatible(null, null, n0, n1))
+    }
+
+    @Test
+    fun `看门狗PTS守卫仅拦截明显回跳`() {
+        // 缓冲无历史(重启前没内容):不拦截
+        assertFalse(WatchdogPolicy.ptsRewound(Long.MIN_VALUE, 0L))
+        // 正常单调推进:不拦截
+        assertFalse(WatchdogPolicy.ptsRewound(1_000_000L, 1_033_334L))
+        // 100ms 容差内的小幅回跳:不清缓冲
+        assertFalse(WatchdogPolicy.ptsRewound(1_000_000L, 950_000L))
+        // 大幅回跳(新编码器时基重置到 0):拦截,清缓冲
+        assertTrue(WatchdogPolicy.ptsRewound(1_000_000L, 0L))
+    }
+
+    @Test
+    fun `看门狗恢复判定需要持续输出_静止重启单帧不算恢复`() {
+        // 静止画面重启后 setSurface 只补推 1 帧定格:不足以判定恢复
+        assertFalse(WatchdogPolicy.outputSustained(1))
+        assertFalse(WatchdogPolicy.outputSustained(WatchdogPolicy.SUSTAINED_PACKETS_AFTER_RESTART - 1))
+        // 达到阈值:持续输出,恢复成功,失败计数清零
+        assertTrue(WatchdogPolicy.outputSustained(WatchdogPolicy.SUSTAINED_PACKETS_AFTER_RESTART))
+        assertTrue(WatchdogPolicy.outputSustained(300))
     }
 }

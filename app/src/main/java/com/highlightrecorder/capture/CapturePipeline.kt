@@ -87,6 +87,39 @@ class CapturePipeline(
     @Volatile
     private var lastRestartMs = 0L
 
+    // ---- 看门狗恢复:保留缓冲策略(I-12) ----
+
+    /** 缓冲中最后一个视频包 PTS;重启保留缓冲后用于 PTS 单调守卫。 */
+    @Volatile
+    private var lastBufferedVideoPtsUs = Long.MIN_VALUE
+
+    /** 看门狗重启前的 csd(取自 videoFormat),供重启后 onOutputFormat 对比。 */
+    @Volatile
+    private var keepRestartPrevCsd0: ByteArray? = null
+
+    @Volatile
+    private var keepRestartPrevCsd1: ByteArray? = null
+
+    /** csd 守卫挂起:看门狗保留缓冲重启后,等新编码器的 onOutputFormat 来判定。 */
+    @Volatile
+    private var keepRestartGuardActive = false
+
+    /** PTS 守卫挂起:看门狗保留缓冲重启后,等首个新包检查时基是否一致。 */
+    @Volatile
+    private var ptsGuardActive = false
+
+    /** 上一次看门狗重启后是否还没有「持续输出」(判定该次恢复失败,退避计数用)。 */
+    @Volatile
+    private var awaitingOutputAfterRestart = false
+
+    /** 重启后累计输出包数(用于持续输出判定)。 */
+    @Volatile
+    private var packetsSinceRestart = 0
+
+    /** 连续恢复失败(无持续输出)次数;输出持续恢复即清零。 */
+    @Volatile
+    private var failedRecoveries = 0
+
     @Volatile
     var running = false
         private set
@@ -109,7 +142,7 @@ class CapturePipeline(
                     return
                 }
                 FileLogger.log(TAG, "rotation changed, restarting encoder ${w}x$h")
-                restartEncoder()
+                restartEncoder(keepBuffer = false)
             }
         }
     }
@@ -143,34 +176,64 @@ class CapturePipeline(
     }
 
     /**
-     * 看门狗触发的编码器恢复:重启编码器(复用 VirtualDisplay)。
-     * 限频 10 秒一次,防止显示事件风暴下反复重启把缓冲反复清空。
+     * 看门狗触发的编码器恢复:重启编码器(复用 VirtualDisplay),**保留回录缓冲**。
+     *
+     * I-12:画面静止时编码器无输出会被误判为中断,此时清空缓冲会把静止前的
+     * 回录内容全部丢掉。改为保留缓冲,兼容性风险由守卫处理:
+     *  - csd 守卫:新编码器 onOutputFormat 的 csd-0/csd-1 与重启前不一致才清空;
+     *  - PTS 守卫:重启后首个新包 PTS 明显回跳(时基不一致)才清空。
+     * 旋转重启(尺寸变更)仍走 [restartEncoder](keepBuffer=false) 无条件清空。
+     *
+     * 退避:连续恢复失败(重启后仍无输出)按 10s→20s→40s→60s 封顶递增间隔;
+     * 恢复输出后计数清零。
      * @return true 表示本次执行了重启
      */
     @Synchronized
     fun recoverEncoder(): Boolean {
         if (!running || virtualDisplay == null) return false
         val now = System.currentTimeMillis()
-        if (now - lastRestartMs < 10_000) return false
-        lastRestartMs = now
-        FileLogger.log(TAG, "watchdog recovery: restarting encoder")
-        restartEncoder()
+        if (now - lastRestartMs < WatchdogPolicy.backoffDelayMs(failedRecoveries)) return false
+        if (awaitingOutputAfterRestart) {
+            failedRecoveries++
+            FileLogger.log(
+                TAG,
+                "watchdog recovery: prior restart produced no output, failedRecoveries=$failedRecoveries",
+            )
+        }
+        FileLogger.log(TAG, "watchdog recovery: restarting encoder (keep buffer)")
+        restartEncoder(keepBuffer = true)
+        awaitingOutputAfterRestart = true
+        packetsSinceRestart = 0
         return true
     }
 
-    /** 旋转变化:重建编码器,复用原 VirtualDisplay(Android 14+ 同一投影实例禁止二次创建)。 */
+    /**
+     * 重建编码器,复用原 VirtualDisplay(Android 14+ 同一投影实例禁止二次创建)。
+     * @param keepBuffer true=看门狗恢复:保留缓冲,由 csd/PTS 守卫兜底;
+     *                   false=旋转:尺寸已变,旧缓冲不可复用,无条件清空。
+     */
     @Synchronized
-    private fun restartEncoder() {
+    private fun restartEncoder(keepBuffer: Boolean) {
         val vd = virtualDisplay
         if (vd == null) {
             FileLogger.log(TAG, "restart without virtual display, ignored")
             return
         }
-        FileLogger.log(TAG, "restartEncoder begin")
+        FileLogger.log(TAG, "restartEncoder begin keepBuffer=$keepBuffer")
         encoder?.stop()
         encoder = null
-        videoBuffer.clear()
-        videoFormat = null
+        if (keepBuffer) {
+            // 保留缓冲,记下重启前的 csd 供新编码器 onOutputFormat 对比。
+            // videoFormat 不清空:若新编码器迟迟无输出,旧缓冲仍可按旧 csd 正常保存。
+            keepRestartPrevCsd0 = videoFormat?.csdBytes("csd-0")
+            keepRestartPrevCsd1 = videoFormat?.csdBytes("csd-1")
+            keepRestartGuardActive = true
+            ptsGuardActive = true
+        } else {
+            videoBuffer.clear()
+            videoFormat = null
+            lastBufferedVideoPtsUs = Long.MIN_VALUE
+        }
         try {
             val enc = createEncoder()
             encoder = enc
@@ -180,17 +243,77 @@ class CapturePipeline(
             // 宽限期:重启后短时间内看门狗不应误报
             lastVideoPacketNs = System.nanoTime()
             lastRestartMs = System.currentTimeMillis()
-            FileLogger.log(TAG, "encoder restarted ${currentWidth}x$currentHeight rotation=$lastRotation")
+            FaultInjection.onEncoderRestarted()
+            FileLogger.log(
+                TAG,
+                "encoder restarted ${currentWidth}x$currentHeight rotation=$lastRotation keepBuffer=$keepBuffer",
+            )
         } catch (t: Throwable) {
             FileLogger.log(TAG, "restart encoder failed", t)
             listener?.onError(t)
             return
         }
-        listener?.onRotationChanged()
+        if (!keepBuffer) {
+            // 旋转路径才重建悬浮窗;看门狗恢复不影响 UI,也不弹「缓冲已重新开始」
+            listener?.onRotationChanged()
+        }
     }
 
     private var currentWidth = 0
     private var currentHeight = 0
+
+    /** 视频编码包统一入口:更新缓冲与 PTS 追踪,并执行保留缓冲重启的 PTS 守卫。 */
+    private fun onVideoOutputPacket(packet: EncodedPacket) {
+        if (ptsGuardActive) {
+            ptsGuardActive = false
+            if (WatchdogPolicy.ptsRewound(lastBufferedVideoPtsUs, packet.ptsUs)) {
+                FileLogger.log(
+                    TAG,
+                    "kept-buffer guard: new encoder pts rewound " +
+                        "(last=$lastBufferedVideoPtsUs new=${packet.ptsUs}), buffer cleared",
+                )
+                videoBuffer.clear()
+                lastBufferedVideoPtsUs = Long.MIN_VALUE
+            }
+        }
+        if (awaitingOutputAfterRestart) {
+            packetsSinceRestart++
+            // 静止画面时重启只会补推 1 帧定格;达到持续输出阈值才算恢复成功
+            if (WatchdogPolicy.outputSustained(packetsSinceRestart)) {
+                awaitingOutputAfterRestart = false
+                failedRecoveries = 0
+            }
+        }
+        lastBufferedVideoPtsUs = packet.ptsUs
+        videoBuffer.onPacket(packet)
+    }
+
+    /** 视频输出格式统一入口:执行保留缓冲重启的 csd 一致性守卫。 */
+    private fun onVideoOutputFormat(format: MediaFormat) {
+        if (keepRestartGuardActive) {
+            keepRestartGuardActive = false
+            val newCsd0 = format.csdBytes("csd-0")
+            val newCsd1 = format.csdBytes("csd-1")
+            if (!WatchdogPolicy.csdCompatible(keepRestartPrevCsd0, keepRestartPrevCsd1, newCsd0, newCsd1)) {
+                FileLogger.log(TAG, "kept-buffer guard: csd changed after restart, buffer cleared")
+                videoBuffer.clear()
+                lastBufferedVideoPtsUs = Long.MIN_VALUE
+            }
+        }
+        videoFormat = format
+        listener?.onVideoFormat(format)
+    }
+
+    /** 提取 format 中的 csd(缺失或读取失败返回 null)。 */
+    private fun MediaFormat.csdBytes(key: String): ByteArray? = try {
+        val bb = getByteBuffer(key) ?: return null
+        val dup = bb.duplicate()
+        val arr = ByteArray(dup.remaining())
+        dup.get(arr)
+        arr
+    } catch (t: Throwable) {
+        null
+    }
 
     /** 创建并启动视频编码器(尺寸按当前旋转与编码器能力解析)。 */
     private fun createEncoder(): VideoEncoder {
@@ -207,12 +330,11 @@ class CapturePipeline(
         enc.listener = object : VideoEncoder.Listener {
             override fun onPacket(packet: EncodedPacket) {
                 lastVideoPacketNs = System.nanoTime()
-                videoBuffer.onPacket(packet)
+                onVideoOutputPacket(packet)
             }
 
             override fun onOutputFormat(format: MediaFormat) {
-                videoFormat = format
-                listener?.onVideoFormat(format)
+                onVideoOutputFormat(format)
             }
 
             override fun onError(t: Throwable) {
@@ -286,6 +408,13 @@ class CapturePipeline(
         audioEncoder = null
         videoBuffer.clear()
         audioBuffer.clear()
+        // 重置看门狗恢复状态,下次录制从干净状态开始
+        lastBufferedVideoPtsUs = Long.MIN_VALUE
+        keepRestartGuardActive = false
+        ptsGuardActive = false
+        awaitingOutputAfterRestart = false
+        packetsSinceRestart = 0
+        failedRecoveries = 0
         FileLogger.log(TAG, "pipeline stopped")
     }
 

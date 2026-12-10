@@ -16,6 +16,7 @@ import android.os.IBinder
 import android.util.Log
 import com.highlightrecorder.buffer.ClipWriter
 import com.highlightrecorder.capture.CapturePipeline
+import com.highlightrecorder.capture.FaultInjection
 import com.highlightrecorder.data.FileLogger
 import com.highlightrecorder.data.SettingsHolder
 import com.highlightrecorder.data.needsMic
@@ -341,7 +342,6 @@ class RecordingService : Service() {
 
     private fun startTicker() {
         ticker?.cancel()
-        stallRecoveries = 0
         ticker = scope.launch {
             while (isActive) {
                 bufferedSeconds.value = ((pipeline?.videoBuffer?.bufferedDurationUs ?: 0L) / 1_000_000L).toInt()
@@ -351,26 +351,22 @@ class RecordingService : Service() {
         }
     }
 
-    /** 连续自动恢复次数,防止无限重启循环。 */
-    private var stallRecoveries = 0
-
-    /** 看门狗:画面编码停滞时自动重启编码器(复用 VirtualDisplay,无需重新授权)。 */
+    /**
+     * 看门狗:画面编码停滞时静默恢复编码器(复用 VirtualDisplay,无需重新授权)。
+     *
+     * I-12:画面静止(不含动态内容)时编码器无输出属正常现象,不是故障——
+     * 此前弹「检测到画面中断」「录制异常」通知会误导用户以为录制已损坏;
+     * 且重启路径现在保留回录缓冲,恢复对用户完全透明。退避节流(10s→20s→
+     * 40s→60s 封顶)在管线内处理,这里只负责触发。
+     */
     private fun checkVideoStall() {
         val p = pipeline ?: return
         if (state.value != State.Recording) return
-        if (!p.videoStalled()) {
-            // 画面恢复正常后重置计数,允许下次故障再次自动恢复
-            stallRecoveries = 0
-            return
-        }
-        FileLogger.log(TAG, "watchdog: video stalled, recoveries so far=$stallRecoveries")
-        if (stallRecoveries < 3 && p.recoverEncoder()) {
-            stallRecoveries++
-            updateNotification("检测到画面中断,正在自动恢复…($stallRecoveries/3)")
-        } else if (stallRecoveries >= 3) {
-            // 三次都救不回来:投影已被系统回收等硬故障,只能提示用户手动重开
-            updateNotification("录制异常且自动恢复失败,请停止后重新开始录制")
-        }
+        // TEST-ONLY:debug 构建轮询故障注入开关;rc/release 为 no-op
+        FaultInjection.refresh()
+        if (!p.videoStalled()) return
+        FileLogger.log(TAG, "watchdog: video stalled, attempting silent recovery")
+        p.recoverEncoder()
     }
 
     private fun cleanup() {
