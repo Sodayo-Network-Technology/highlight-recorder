@@ -26,6 +26,9 @@ object WatchdogPolicy {
     fun outputSustained(packetsSinceRestart: Int): Boolean =
         packetsSinceRestart >= SUSTAINED_PACKETS_AFTER_RESTART
 
+    /** 保存提示的画面空档下限:低于该时长可能只是短暂抖动,不打扰用户。 */
+    const val STALE_VIDEO_NOTICE_THRESHOLD_MS = 2_000L
+
     /**
      * 连续恢复失败后的重试退避间隔:
      * 0 次失败=10s, 1 次=20s, 2 次=40s, ≥3 次=60s 封顶。
@@ -65,5 +68,25 @@ object WatchdogPolicy {
     fun ptsRewound(lastBufferedPtsUs: Long, newPacketPtsUs: Long): Boolean {
         if (lastBufferedPtsUs == Long.MIN_VALUE) return false
         return newPacketPtsUs < lastBufferedPtsUs - PTS_REWIND_TOLERANCE_US
+    }
+
+    /**
+     * 保存成功但画面已停滞时的补充提示。
+     *
+     * 背景(I-12):画面持续无输出时缓冲里只剩故障前的旧画面,快照按缓冲末包
+     * 取 30s 窗口,保存仍会"成功",但成片内容截止在故障发生时刻。仅凭
+     * [idleMs] 无法区分「静止画面」和「真故障」,必须同时满足看门狗重启后
+     * 一个输出包都没有(真故障)才提示,避免静止保存误报。
+     *
+     * @param idleMs 距离最后一个真正进入缓冲的视频包的毫秒数,null=尚未录制/无包
+     * @param restartProducedNoOutput 重启后至今没有任何视频包(真故障信号)
+     */
+    fun staleVideoNotice(idleMs: Long?, restartProducedNoOutput: Boolean): String? {
+        if (!restartProducedNoOutput) return null
+        if (idleMs == null) return null
+        if (idleMs < STALE_VIDEO_NOTICE_THRESHOLD_MS) return null
+        // 四舍五入到整秒,与通知/Toast 里的「约 N 秒前」一致
+        val seconds = ((idleMs + 500) / 1000).toInt()
+        return "画面截止到约 $seconds 秒前，最近画面未录到，录制可能已中断"
     }
 }

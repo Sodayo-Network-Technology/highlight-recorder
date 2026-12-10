@@ -17,6 +17,7 @@ import android.util.Log
 import com.highlightrecorder.buffer.ClipWriter
 import com.highlightrecorder.capture.CapturePipeline
 import com.highlightrecorder.capture.FaultInjection
+import com.highlightrecorder.capture.WatchdogPolicy
 import com.highlightrecorder.data.FileLogger
 import com.highlightrecorder.data.SettingsHolder
 import com.highlightrecorder.data.needsMic
@@ -73,8 +74,12 @@ class RecordingService : Service() {
         data class Error(val message: String) : State()
     }
 
-    /** 最近一次保存结果(UI/悬浮窗用于弹提示)。 */
-    data class SavedEvent(val uri: String, val durationMs: Long)
+    /** 最近一次保存结果(UI/悬浮窗用于弹提示)。[warning] 非空表示成片画面已截止。 */
+    data class SavedEvent(
+        val uri: String,
+        val durationMs: Long,
+        val warning: String? = null,
+    )
 
     private var pipeline: CapturePipeline? = null
     private var projection: MediaProjection? = null
@@ -244,8 +249,9 @@ class RecordingService : Service() {
                 savedEvents.collect { ev ->
                     android.widget.Toast.makeText(
                         this@RecordingService,
-                        "已保存 %.1f 秒高光".format(ev.durationMs / 1000f),
-                        android.widget.Toast.LENGTH_SHORT,
+                        savedText(ev.durationMs, ev.warning),
+                        if (ev.warning != null) android.widget.Toast.LENGTH_LONG
+                        else android.widget.Toast.LENGTH_SHORT,
                     ).show()
                 }
             }
@@ -290,6 +296,17 @@ class RecordingService : Service() {
         if (state.value == State.Saving) return
         state.value = State.Saving
 
+        // 保存瞬间判定成片画面是否已截止:重启后零输出且空档≥2s 才提示,
+        // 静止画面(重启后有补推帧)与短故障恢复后均不提示。
+        val idleMs = p.videoIdleMs()
+        val restartNoOutput = p.restartProducedNoOutput
+        val saveWarning = WatchdogPolicy.staleVideoNotice(idleMs, restartNoOutput)
+        FileLogger.log(
+            TAG,
+            "save stale check: idleMs=$idleMs restartNoOutput=$restartNoOutput " +
+                "warning=${saveWarning ?: "none"}",
+        )
+
         val (video, audio) = p.snapshot(settings.rewindSeconds * 1_000_000L)
         val audioFormat = p.audioFormat
 
@@ -313,12 +330,14 @@ class RecordingService : Service() {
                     this@RecordingService, video, audio, videoFormat,
                     if (audio.isEmpty()) null else audioFormat,
                 )
-                savedEvents.tryEmit(SavedEvent(result.uri.toString(), result.durationMs))
+                savedEvents.tryEmit(
+                    SavedEvent(result.uri.toString(), result.durationMs, saveWarning),
+                )
                 // 云端上传:文件已落盘 → 任务入库 → 入队(顺序不可倒,失败不影响保存)
                 com.highlightrecorder.upload.UploadCoordinator.onClipSaved(
                     this@RecordingService, result.uri, result.sizeBytes, result.durationMs,
                 )
-                updateNotification("已保存 %.1f 秒高光".format(result.durationMs / 1000f))
+                updateNotification(savedText(result.durationMs, saveWarning))
             } catch (t: Throwable) {
                 Log.e(TAG, "save failed", t)
                 // R42：存储不足等失败给可操作中文提示；不只写通知栏，同时 Toast，
@@ -338,6 +357,12 @@ class RecordingService : Service() {
                 if (pipeline != null) state.value = State.Recording
             }
         }
+    }
+
+    /** 保存成功文案:画面停滞时追加说明;正常保存保持原文案不变。 */
+    private fun savedText(durationMs: Long, warning: String?): String {
+        val base = "已保存 %.1f 秒高光".format(durationMs / 1000f)
+        return if (warning != null) "$base（$warning）" else base
     }
 
     private fun startTicker() {

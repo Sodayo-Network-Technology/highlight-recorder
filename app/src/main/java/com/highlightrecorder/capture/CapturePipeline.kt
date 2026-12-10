@@ -83,6 +83,15 @@ class CapturePipeline(
     @Volatile
     private var lastVideoPacketNs = 0L
 
+    /**
+     * 最近一个**真正进入回录缓冲**的视频包时间(nanoTime)。
+     * 与 [lastVideoPacketNs] 不同:后者在编码器重启时会被宽限重置,不能代表
+     * 画面内容的新鲜度;本字段只在 [onVideoOutputPacket] 更新,用于判断
+     * 保存时成片画面已经停滞多久。
+     */
+    @Volatile
+    private var lastBufferedPacketNs = 0L
+
     /** 上次编码器重启时间(ms),限频防止显示事件风暴导致反复重启。 */
     @Volatile
     private var lastRestartMs = 0L
@@ -174,6 +183,23 @@ class CapturePipeline(
         if (last <= 0) return false
         return (System.nanoTime() - last) / 1_000_000 > stallMs
     }
+
+    /**
+     * 距离最后一个真正进入缓冲的视频包的毫秒数。
+     * 未录制或尚无视频包返回 null。保存时用于判断成片画面是否已截止在过去。
+     */
+    fun videoIdleMs(): Long? {
+        val last = lastBufferedPacketNs
+        if (!running || last <= 0L) return null
+        return ((System.nanoTime() - last) / 1_000_000L).coerceAtLeast(0L)
+    }
+
+    /**
+     * 看门狗重启后至今一个输出包都没有(真故障),可与「静止画面重启后补推帧」区分。
+     * 仅在 [recoverEncoder] 执行过一次重启后才可能为 true。
+     */
+    val restartProducedNoOutput: Boolean
+        get() = awaitingOutputAfterRestart && packetsSinceRestart == 0
 
     /**
      * 看门狗触发的编码器恢复:重启编码器(复用 VirtualDisplay),**保留回录缓冲**。
@@ -286,6 +312,7 @@ class CapturePipeline(
         }
         lastBufferedVideoPtsUs = packet.ptsUs
         videoBuffer.onPacket(packet)
+        lastBufferedPacketNs = System.nanoTime()
     }
 
     /** 视频输出格式统一入口:执行保留缓冲重启的 csd 一致性守卫。 */
@@ -410,6 +437,7 @@ class CapturePipeline(
         audioBuffer.clear()
         // 重置看门狗恢复状态,下次录制从干净状态开始
         lastBufferedVideoPtsUs = Long.MIN_VALUE
+        lastBufferedPacketNs = 0L
         keepRestartGuardActive = false
         ptsGuardActive = false
         awaitingOutputAfterRestart = false
