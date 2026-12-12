@@ -44,6 +44,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.highlightrecorder.data.VideoItem
 import com.highlightrecorder.data.VideoRepository
+import com.highlightrecorder.upload.Deps
+import com.highlightrecorder.upload.ManualUploadDecision
+import com.highlightrecorder.upload.ManualUploadResult
+import com.highlightrecorder.upload.enqueueManualUpload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -65,6 +69,8 @@ fun LibraryScreen(onBack: () -> Unit, onGoTrash: () -> Unit) {
     var loaded by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var pendingTrash by remember { mutableStateOf<List<VideoItem>?>(null) }
+    var pendingUpload by remember { mutableStateOf<List<VideoItem>?>(null) }
+    var uploadBusy by remember { mutableStateOf(false) }
     val selectionMode = selected.isNotEmpty()
     val trashDays = com.highlightrecorder.data.SettingsHolder.current.trashAutoDeleteDays
 
@@ -120,6 +126,66 @@ fun LibraryScreen(onBack: () -> Unit, onGoTrash: () -> Unit) {
         }
     }
 
+    // 手动上传（先仅存本机、稍后从片库挑一段送往本人已配对目标）
+    pendingUpload?.let { items ->
+        val snapshot = remember(items) { Deps.get(context).tokenStore.uploadSnapshot() }
+        AlertDialog(
+            onDismissRequest = { if (!uploadBusy) pendingUpload = null },
+            title = { Text(if (items.size > 1) "上传 ${items.size} 段到网盘?" else "上传该视频到网盘?") },
+            text = {
+                Column {
+                    if (snapshot == null) {
+                        Text("尚未绑定设备。请先到「上传设置」完成配对；本次不会发送任何内容，原件保留。")
+                    } else {
+                        Text("目标：${snapshot.target.label ?: snapshot.target.id.take(12)}")
+                        Spacer(Modifier.size(6.dp))
+                        Text("原件保留在本机；上传进度可在「上传队列」查看。同一段不会重复入队。")
+                    }
+                }
+            },
+            confirmButton = {
+                if (snapshot == null) {
+                    TextButton(onClick = { pendingUpload = null }) { Text("知道了") }
+                } else {
+                    TextButton(enabled = !uploadBusy, onClick = {
+                        uploadBusy = true
+                        scope.launch {
+                            var queued = 0
+                            var tracked = 0
+                            var done = 0
+                            var failed = 0
+                            items.forEach { item ->
+                                when (val r = enqueueManualUpload(
+                                    context, item.uri, item.name, item.sizeBytes, item.durationMs,
+                                )) {
+                                    is ManualUploadResult.Queued -> queued++
+                                    is ManualUploadResult.Failed -> failed++
+                                    is ManualUploadResult.Rejected -> when (r.decision) {
+                                        ManualUploadDecision.ALREADY_DONE -> done++
+                                        else -> tracked++
+                                    }
+                                }
+                            }
+                            uploadBusy = false
+                            pendingUpload = null
+                            selected = emptySet()
+                            val parts = buildList {
+                                if (queued > 0) add("已入队 $queued")
+                                if (tracked > 0) add("已在队列 $tracked")
+                                if (done > 0) add("已上传过 $done")
+                                if (failed > 0) add("失败 $failed")
+                            }.joinToString("，")
+                            Toast.makeText(context, parts.ifEmpty { "没有可上传的片段" }, Toast.LENGTH_LONG).show()
+                        }
+                    }) { Text(if (uploadBusy) "上传中…" else "确认上传") }
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !uploadBusy, onClick = { pendingUpload = null }) { Text("取消") }
+            },
+        )
+    }
+
     // 删除(移入回收站)二次确认
     pendingTrash?.let { items ->
         AlertDialog(
@@ -156,6 +222,10 @@ fun LibraryScreen(onBack: () -> Unit, onGoTrash: () -> Unit) {
                 TextButton(onClick = {
                     selected = if (selected.size == clips.size) emptySet() else clips.map { it.id }.toSet()
                 }) { Text(if (selected.size == clips.size) "取消全选" else "全选") }
+                TextButton(
+                    enabled = !uploadBusy,
+                    onClick = { pendingUpload = clips.filter { it.id in selected } },
+                ) { Text("上传") }
                 TextButton(onClick = { share(clips.filter { it.id in selected }) }) { Text("分享") }
                 TextButton(onClick = { pendingTrash = clips.filter { it.id in selected } }) {
                     Text("删除", color = MaterialTheme.colorScheme.error)
@@ -195,6 +265,7 @@ fun LibraryScreen(onBack: () -> Unit, onGoTrash: () -> Unit) {
                             if (!selectionMode) selected = setOf(item.id)
                         },
                         onShare = { share(listOf(item)) },
+                        onUpload = { pendingUpload = listOf(item) },
                         onDelete = { pendingTrash = listOf(item) },
                     )
                 }
@@ -214,6 +285,7 @@ private fun ClipRow(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onShare: () -> Unit,
+    onUpload: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -282,6 +354,7 @@ private fun ClipRow(
                 if (!selectionMode) {
                     Row {
                         TextButton(onClick = onShare) { Text("分享") }
+                        TextButton(onClick = onUpload) { Text("上传") }
                         TextButton(onClick = onDelete) { Text("删除") }
                     }
                 }
