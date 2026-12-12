@@ -55,6 +55,8 @@ class RecordingService : Service() {
 
         val state = MutableStateFlow<State>(State.Idle)
         val bufferedSeconds = MutableStateFlow(0)
+        /** 本次录制开始时刻（D-95：区分运行时间/内部缓冲/可保存上限）；0=未运行。 */
+        val startedAtMs = MutableStateFlow(0L)
         val savedEvents = MutableSharedFlow<SavedEvent>(extraBufferCapacity = 4)
 
         fun startIntent(context: Context, resultCode: Int, data: Intent): Intent =
@@ -236,6 +238,7 @@ class RecordingService : Service() {
             p.start()
             pipeline = p
             state.value = State.Recording
+            startedAtMs.value = System.currentTimeMillis()
             startTicker()
             showOverlay()
             degraded = false
@@ -278,6 +281,7 @@ class RecordingService : Service() {
         cleanup()
         state.value = State.Idle
         bufferedSeconds.value = 0
+        startedAtMs.value = 0L
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

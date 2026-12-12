@@ -65,7 +65,14 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
         val expiresAtMs: Long = 0L,
         val busy: Boolean = false,
         val error: String? = null,
-    )
+        /** 配对时与网页端一致的设备名；旧数据缺失=null（不得用机型冒充）。 */
+        val deviceName: String? = null,
+        /** 服务端签发的可信接收位置（仅配对快照可用时非空）。 */
+        val targetLabel: String? = null,
+        val targetBase: String? = null,
+        val targetId: String? = null,
+        val ingestUri: String? = null,
+    ) { val targetVerified: Boolean get() = !targetId.isNullOrBlank() && !targetBase.isNullOrBlank() }
 
     private val _pairState = MutableStateFlow(PairUiState())
     val pairState: StateFlow<PairUiState> = _pairState
@@ -83,10 +90,16 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshPairState() {
         val store = deps.tokenStore
+        val snap = store.uploadSnapshot()
         _pairState.value = PairUiState(
             paired = store.isPaired(),
             deviceId = store.deviceId(),
             expiresAtMs = store.expiresAtMs(),
+            deviceName = store.deviceName(),
+            targetLabel = snap?.target?.label,
+            targetBase = snap?.target?.base,
+            targetId = snap?.target?.id,
+            ingestUri = snap?.ingestUri,
         )
     }
 
@@ -113,6 +126,7 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
                     pairBase = base.toString(),
                     ingestTargetId = result.ingestTargetId,
                     ingestTargetLabel = result.ingestTargetLabel,
+                    deviceName = name,
                 )
                 refreshPairState()
                 // 配对成功立即恢复认证暂停/排队任务,不等下次 App 启动的 reconcile

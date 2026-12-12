@@ -64,18 +64,25 @@ fun UploadScreen(viewModel: UploadViewModel, onBack: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            Text("上传队列", style = MaterialTheme.typography.headlineSmall)
+            Text("上传记录", style = MaterialTheme.typography.headlineSmall)
+        }
+        item {
+            Text(
+                "上传完成后仍需回到 OA 的业务记录中关联并提交。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         item {
             Text(
                 when {
-                    !settings.enabled -> "云端自动上传未启用,可在设置页开启;保存的录像仅留在本机,仍可从片库手动上传。"
-                    !settings.serverUrlValid -> "服务器地址未配置或无效(仅允许 https 公网地址)。"
-                    settings.token.isBlank() && !pair.paired ->
-                        "尚未配置凭据:请在设置页完成设备配对(推荐)或填写开发期令牌。"
-                    else -> "保存成功后自动上传到 Sodayo SH Drive(${
-                        if (pair.paired) "配对目录" else settings.targetFolder
-                    })。"
+                    !settings.enabled -> "自动上传关闭；保存的片段只在本机，可从片库手动上传。"
+                    !settings.serverUrlValid -> "云盘地址未配置或无效；请先完成设备绑定。"
+                    !pair.paired ->
+                        "尚未绑定设备；请从首页或设置进入「设备绑定」。"
+                    !pair.targetVerified ->
+                        "已配对，但服务端没有返回可信接收位置；上传会被阻止，请重新核对岗位。"
+                    else -> "保存成功后自动上传到已绑定接收位置（${pair.targetLabel ?: "可信岗位"}）。"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

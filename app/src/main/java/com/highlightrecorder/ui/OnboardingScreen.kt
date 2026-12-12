@@ -7,14 +7,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -26,10 +27,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.highlightrecorder.data.SettingsHolder
 
 /**
- * 分步权限引导:每项说明"为什么需要",授权状态实时刷新。
- * MediaProjection 属每次会话同意,此处只做说明,实际弹窗在开始录制时。
+ * D-95 首启知情说明 + 权限引导。
+ *
+ * 先讲清楚：录整个屏幕、只录设备声音、回录最近 N 秒、轻点悬浮球只存本机、
+ * 长按悬浮球/回首页停止、默认不上传。系统录屏授权只在用户明确点开始时请求。
+ *
+ * 权限按实际行为分层：悬浮窗推荐；通知可选；存储仅 Android 9 及以下；
+ * 电池优化只是建议，不能暗示必开。
  */
 @Composable
 fun OnboardingScreen(
@@ -38,6 +45,7 @@ fun OnboardingScreen(
 ) {
     val context = LocalContext.current
     val perms by viewModel.permissions.collectAsState()
+    val rewind = SettingsHolder.current.rewindSeconds
 
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -54,73 +62,90 @@ fun OnboardingScreen(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("欢迎使用高光回录", style = MaterialTheme.typography.headlineSmall)
+        BrandHeader("手机端取证 · 本地优先")
+        Spacer(Modifier.height(4.dp))
+        Text("开始前，知道会录什么", style = MaterialTheme.typography.headlineSmall)
         Text(
-            "by owen88ob · GPL-3.0 开源",
-            style = MaterialTheme.typography.bodySmall,
+            "录制的是整个屏幕，屏幕上的消息和切换到的其他应用也可能被录到。请先收起私人内容。",
+            style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Text(
-            "开始前需要以下几项授权,逐项完成即可:",
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        Spacer(Modifier.height(4.dp))
 
-        PermissionCard(
-            title = "1. 悬浮窗权限",
-            why = "在游戏全屏画面上显示保存按钮,不打断操作。",
-            granted = perms.overlay,
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            context.startActivity(PermissionHelper.overlaySettingsIntent(context))
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FactRow("回录长度", "最近 $rewind 秒")
+                FactRow("声音", "设备声音（麦克风关闭）")
+                FactRow("保存方式", "轻点悬浮球，仅存本机")
+                FactRow("停止方式", "长按悬浮球，或回首页停止")
+                FactRow("自动上传", "关闭；需要时在片库手动选择")
+            }
         }
 
+        Text("下一步由系统询问是否共享屏幕；取消或返回都不会开始采集。", style = MaterialTheme.typography.bodySmall)
+        Text("权限按实际用途分开，只有屏幕录制会在开始时由系统确认。", style = MaterialTheme.typography.bodySmall)
+
         PermissionCard(
-            title = "2. 屏幕录制(每次需确认)",
-            why = "Android 系统安全要求:每次开始录制都会弹一次系统确认框,这是正常现象。点主页「开始录制」时确认即可。",
+            title = "悬浮窗（推荐）",
+            why = "在游戏画面上显示保存按钮。不授权也能录制，从首页保存即可。",
+            granted = perms.overlay,
+            optional = true,
+        ) { context.startActivity(PermissionHelper.overlaySettingsIntent(context)) }
+
+        PermissionCard(
+            title = "屏幕录制（开始时确认）",
+            why = "Android 安全要求：每次开始录制都会弹一次系统确认框。",
             granted = true,
             actionLabel = "知道了",
         ) {}
 
         PermissionCard(
-            title = "3. 通知权限",
-            why = "前台录制服务需要常驻通知(Android 13+ 需授权),也用于提示保存结果。",
+            title = "通知（可选）",
+            why = "显示保存结果和录制状态；不授权不阻止录制。",
             granted = perms.notification,
-        ) {
-            notifLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-        }
+            optional = true,
+        ) { notifLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS) }
 
         PermissionCard(
-            title = "4. 存储权限",
-            why = "保存高光视频到相册(仅 Android 9 及以下需要,你的系统可能显示已授权)。",
+            title = "存储（仅 Android 9 及以下）",
+            why = "新系统通过系统相册保存，不需要这个权限。",
             granted = perms.storage,
-        ) {
-            storageLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        }
+            optional = true,
+        ) { storageLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) }
 
         PermissionCard(
-            title = "5. 电池优化白名单(建议)",
-            why = "防止录制被系统在后台杀掉导致游戏中断录制。可选,但强烈建议。",
+            title = "电池优化白名单（可选建议）",
+            why = "长时间录制更稳；不开启也能录制，不是必需项。",
             granted = perms.battery,
+            optional = true,
         ) {
-            runCatching {
-                context.startActivity(PermissionHelper.batteryWhitelistIntent(context))
-            }.onFailure {
-                context.startActivity(PermissionHelper.appSettingsIntent(context))
-            }
+            runCatching { context.startActivity(PermissionHelper.batteryWhitelistIntent(context)) }
+                .onFailure { context.startActivity(PermissionHelper.appSettingsIntent(context)) }
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(4.dp))
 
         Button(
             onClick = {
                 viewModel.markOnboarded()
                 onFinished()
             },
-            enabled = perms.mandatoryOk,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(if (perms.mandatoryOk) "全部就绪,进入主页" else "请先完成上方必需项")
-        }
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp),
+        ) { Text("完成设置，进入首页") }
+
+        OutlinedButton(
+            onClick = {
+                viewModel.markOnboarded()
+                onFinished()
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+        ) { Text("暂不录制，先看看") }
     }
 }
 
@@ -130,6 +155,7 @@ private fun PermissionCard(
     why: String,
     granted: Boolean,
     actionLabel: String = "去授权",
+    optional: Boolean = false,
     onAction: () -> Unit,
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -142,19 +168,16 @@ private fun PermissionCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(title, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(4.dp))
-                Text(why, style = MaterialTheme.typography.bodySmall)
+                Text(why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (granted) {
                 Text(
-                    "已就绪",
+                    if (optional) "已开启" else "已就绪",
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(start = 8.dp),
                 )
             } else {
-                OutlinedButton(
-                    onClick = onAction,
-                    modifier = Modifier.padding(start = 8.dp),
-                ) {
+                OutlinedButton(onClick = onAction, modifier = Modifier.padding(start = 8.dp)) {
                     Text(actionLabel)
                 }
             }

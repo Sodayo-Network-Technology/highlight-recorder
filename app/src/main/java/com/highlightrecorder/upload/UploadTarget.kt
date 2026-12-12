@@ -34,6 +34,8 @@ class PairedUploadSnapshot(
     val ingestUri: String,
     private val token: String,
     val deviceId: Long,
+    /** 配对时与网页端一致的设备名称；旧数据可能缺失（不得用机型冒充）。 */
+    val deviceName: String? = null,
 ) {
     fun usable(): Boolean = target.valid() && ingestUri.isNotBlank() && token.isNotBlank()
 

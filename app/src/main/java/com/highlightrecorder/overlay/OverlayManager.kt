@@ -35,6 +35,25 @@ class OverlayManager(private val context: Context) {
         /** 位置同时按屏幕比例存一份,旋转后按比例还原,避免绝对像素坐标出屏/跑偏。 */
         private const val KEY_XF = "pos_x_frac"
         private const val KEY_YF = "pos_y_frac"
+
+        /** D-95：应用自身在前台时隐藏悬浮球，避免遮挡首页/片库/设置；进入游戏/他人应用再显示。 */
+        @Volatile private var appForeground = false
+        @Volatile private var active: OverlayManager? = null
+
+        fun setAppInForeground(foreground: Boolean) {
+            appForeground = foreground
+            active?.let { mgr ->
+                if (foreground) {
+                    mgr.hide()
+                } else if (RecordingService.state.value == RecordingService.State.Recording) {
+                    mgr.show()
+                }
+            }
+        }
+    }
+
+    init {
+        active = this
     }
 
     private val wm = context.getSystemService(WindowManager::class.java)
@@ -51,6 +70,7 @@ class OverlayManager(private val context: Context) {
     @SuppressLint("ClickableViewAccessibility")
     fun show() {
         if (button != null) return
+        if (appForeground) return
         if (!canDraw()) {
             Log.w(TAG, "no overlay permission")
             return
@@ -73,8 +93,9 @@ class OverlayManager(private val context: Context) {
             clampedX = (prefs.getFloat(KEY_XF, 0f) * maxX).toInt().coerceIn(0, maxX)
             clampedY = (prefs.getFloat(KEY_YF, 0.3f) * maxY).toInt().coerceIn(0, maxY)
         } else {
-            clampedX = prefs.getInt(KEY_X, dp(16)).coerceIn(0, maxX)
-            clampedY = prefs.getInt(KEY_Y, dp(200)).coerceIn(0, maxY)
+            // D-95：新用户默认贴右侧中下部，避开游戏左侧摇杆与首页核心内容。
+            clampedX = (screenW - dp(64)).coerceIn(0, maxX)
+            clampedY = (screenH * 0.62f).toInt().coerceIn(0, maxY)
         }
 
         val params = WindowManager.LayoutParams(
