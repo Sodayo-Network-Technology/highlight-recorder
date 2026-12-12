@@ -117,13 +117,8 @@ class CapturePipeline(
     @Volatile
     private var ptsGuardActive = false
 
-    /** 上一次看门狗重启后是否还没有「持续输出」(判定该次恢复失败,退避计数用)。 */
-    @Volatile
-    private var awaitingOutputAfterRestart = false
-
-    /** 重启后累计输出包数(用于持续输出判定)。 */
-    @Volatile
-    private var packetsSinceRestart = 0
+    /** 重启后「无输出」判定状态；必须在重启编码器之前 begin()。 */
+    private val recoveryGate = RecoveryGate()
 
     /** 连续恢复失败(无持续输出)次数;输出持续恢复即清零。 */
     @Volatile
@@ -199,7 +194,7 @@ class CapturePipeline(
      * 仅在 [recoverEncoder] 执行过一次重启后才可能为 true。
      */
     val restartProducedNoOutput: Boolean
-        get() = awaitingOutputAfterRestart && packetsSinceRestart == 0
+        get() = recoveryGate.awaiting && recoveryGate.packets == 0
 
     /**
      * 看门狗触发的编码器恢复:重启编码器(复用 VirtualDisplay),**保留回录缓冲**。
@@ -219,7 +214,7 @@ class CapturePipeline(
         if (!running || virtualDisplay == null) return false
         val now = System.currentTimeMillis()
         if (now - lastRestartMs < WatchdogPolicy.backoffDelayMs(failedRecoveries)) return false
-        if (awaitingOutputAfterRestart) {
+        if (recoveryGate.awaiting) {
             failedRecoveries++
             FileLogger.log(
                 TAG,
@@ -227,9 +222,11 @@ class CapturePipeline(
             )
         }
         FileLogger.log(TAG, "watchdog recovery: restarting encoder (keep buffer)")
+        // 先开始新一轮恢复计数，再重启编码器：restartEncoder 里创建 codec、挂 surface
+        // 之后，新编码器可能立刻回调（静止画面会补推一帧）；若返回后才清零计数，
+        // 这一帧会被覆盖，restartProducedNoOutput 仍为 true，保存时误报「画面截止」。
+        recoveryGate.begin()
         restartEncoder(keepBuffer = true)
-        awaitingOutputAfterRestart = true
-        packetsSinceRestart = 0
         return true
     }
 
@@ -302,13 +299,9 @@ class CapturePipeline(
                 lastBufferedVideoPtsUs = Long.MIN_VALUE
             }
         }
-        if (awaitingOutputAfterRestart) {
-            packetsSinceRestart++
-            // 静止画面时重启只会补推 1 帧定格;达到持续输出阈值才算恢复成功
-            if (WatchdogPolicy.outputSustained(packetsSinceRestart)) {
-                awaitingOutputAfterRestart = false
-                failedRecoveries = 0
-            }
+        // 静止画面时重启只会补推 1 帧定格;达到持续输出阈值才算恢复成功。
+        if (recoveryGate.onPacket()) {
+            failedRecoveries = 0
         }
         lastBufferedVideoPtsUs = packet.ptsUs
         videoBuffer.onPacket(packet)
@@ -440,8 +433,7 @@ class CapturePipeline(
         lastBufferedPacketNs = 0L
         keepRestartGuardActive = false
         ptsGuardActive = false
-        awaitingOutputAfterRestart = false
-        packetsSinceRestart = 0
+        recoveryGate.reset()
         failedRecoveries = 0
         FileLogger.log(TAG, "pipeline stopped")
     }
