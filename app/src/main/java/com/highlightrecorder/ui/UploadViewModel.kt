@@ -7,7 +7,6 @@ import com.highlightrecorder.data.SettingsCorruptionSignal
 import com.highlightrecorder.data.SettingsResetNoticeController
 import com.highlightrecorder.upload.AndroidUploadRuntime
 import com.highlightrecorder.upload.AuthProbeOutcome
-import com.highlightrecorder.upload.BaseUrlValidator
 import com.highlightrecorder.upload.Deps
 import com.highlightrecorder.upload.LandedCheck
 import com.highlightrecorder.upload.RetargetDecision
@@ -24,6 +23,7 @@ import com.highlightrecorder.upload.checkLanded
 import com.highlightrecorder.upload.decideRetarget
 import com.highlightrecorder.upload.waitKindOf
 import com.highlightrecorder.upload.auth.DevicePairingClient
+import com.highlightrecorder.upload.auth.PairingCoordinator
 import com.highlightrecorder.upload.db.UploadTaskEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -103,38 +103,46 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    /** 用网页端生成的配对码兑换设备 Token;成功即保存(Keystore 加密)。
-     *  设备名必须与网页端发起配对时的名称一致(契约 §3.2,不符=403)。 */
-    fun pair(pairCode: String, deviceName: String) {
-        val code = pairCode.trim()
-        val name = deviceName.trim()
-        if (code.isEmpty() || name.isEmpty() || _pairState.value.busy) return
+    /**
+     * 用网页端生成的配对码兑换设备 Token;成功即保存(Keystore 加密)。
+     * 设备名必须与网页端发起配对时的名称一致(契约 §3.2,不符=403)。
+     *
+     * D-96：兑换地址取**调用方此刻显示的输入框内容** [typedAddress]，经
+     * [PairingCoordinator] 先落盘、再读回核对，只用核对过的地址兑换；
+     * 保存失败或读回不一致时不向任何站点兑换（不会退回旧地址）。
+     * 配对码只在本次调用的参数里传递，调用方传完即清空输入框。
+     */
+    fun pair(pairCode: String, deviceName: String, typedAddress: String) {
+        if (_pairState.value.busy) return
         viewModelScope.launch {
             _pairState.value = _pairState.value.copy(busy = true, error = null)
-            try {
-                val settings = deps.settingsRepo.snapshot()
-                val base = BaseUrlValidator.validate(settings.serverUrl)
-                    ?: throw com.highlightrecorder.upload.auth.PairingException("请先填写有效的服务器地址(https 公网)")
-                val client = DevicePairingClient(base)
-                val result = client.exchange(code, name)
-                // PATCH-APK-03：token 与「本次已验证的 base + 目标身份」同批落盘
-                deps.tokenStore.save(
-                    token = result.token,
-                    deviceId = result.deviceId,
-                    ingestUri = result.ingestUri,
-                    expiresAtMs = result.expiresAtMs,
-                    pairBase = base.toString(),
-                    ingestTargetId = result.ingestTargetId,
-                    ingestTargetLabel = result.ingestTargetLabel,
-                    deviceName = name,
-                )
-                refreshPairState()
-                // 配对成功立即恢复认证暂停/排队任务,不等下次 App 启动的 reconcile
-                // (兑现队列文案"重新配对成功后会自动继续上传")
-                UploadCoordinator.resumeAfterAuthRestored(getApplication())
-                _pairState.value = _pairState.value.copy(busy = false)
-            } catch (e: Exception) {
-                _pairState.value = _pairState.value.copy(busy = false, error = e.message ?: "配对失败")
+            val coordinator = PairingCoordinator(
+                settingsRepo = deps.settingsRepo,
+                exchangeAt = { base, code, name -> DevicePairingClient(base).exchange(code, name) },
+                save = { result, base, name ->
+                    // PATCH-APK-03：token 与「本次已验证的 base + 目标身份」同批落盘
+                    deps.tokenStore.save(
+                        token = result.token,
+                        deviceId = result.deviceId,
+                        ingestUri = result.ingestUri,
+                        expiresAtMs = result.expiresAtMs,
+                        pairBase = base.toString(),
+                        ingestTargetId = result.ingestTargetId,
+                        ingestTargetLabel = result.ingestTargetLabel,
+                        deviceName = name,
+                    )
+                },
+            )
+            val outcome = coordinator.pair(pairCode, deviceName, typedAddress)
+            when (outcome) {
+                is PairingCoordinator.Outcome.Success -> {
+                    refreshPairState()
+                    // 只恢复此前已确认、且目标等于本次绑定目标的任务;不碰这次手选的片段
+                    UploadCoordinator.resumeAfterAuthRestored(getApplication())
+                    _pairState.value = _pairState.value.copy(busy = false, error = null)
+                }
+                is PairingCoordinator.Outcome.Rejected ->
+                    _pairState.value = _pairState.value.copy(busy = false, error = outcome.message)
             }
         }
     }

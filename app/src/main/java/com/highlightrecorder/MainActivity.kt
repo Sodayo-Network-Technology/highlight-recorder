@@ -39,6 +39,12 @@ import com.highlightrecorder.ui.UploadScreen
 import com.highlightrecorder.ui.UploadViewModel
 import com.highlightrecorder.ui.theme.HighlightRecorderTheme
 
+/** 去绑定页往返时保留的整组选片（只存原片 URI，跨旋转保留）。 */
+private val PendingUrisSaver = androidx.compose.runtime.saveable.listSaver<List<String>, String>(
+    save = { it },
+    restore = { it },
+)
+
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,8 +84,10 @@ class MainActivity : ComponentActivity() {
                     var route by rememberSaveable {
                         mutableStateOf(if (vm.onboarded.value) "home" else "onboarding")
                     }
-                    // 片库未绑定 → 绑定页 → 回到原片再次确认
-                    var pendingUploadUri by rememberSaveable { mutableStateOf<String?>(null) }
+                    // 片库未绑定 → 绑定页 → 回到原片再次确认（整组选片，保持顺序）
+                    var pendingUploadUris by rememberSaveable(stateSaver = PendingUrisSaver) {
+                        mutableStateOf<List<String>>(emptyList())
+                    }
                     // 应用内播放器状态（进程重建后回到片库，不崩）
                     var playerUri by rememberSaveable { mutableStateOf<String?>(null) }
                     var playerName by rememberSaveable { mutableStateOf("") }
@@ -91,7 +99,7 @@ class MainActivity : ComponentActivity() {
                         route = when (route) {
                             "trash" -> "library"
                             "player" -> "library"
-                            "pair" -> if (pendingUploadUri != null) "library" else "home"
+                            "pair" -> if (pendingUploadUris.isNotEmpty()) "library" else "home"
                             else -> "home"
                         }
                     }
@@ -142,6 +150,7 @@ class MainActivity : ComponentActivity() {
                     when (route) {
                         "onboarding" -> OnboardingScreen(
                             viewModel = vm,
+                            uploadViewModel = uploadVm,
                             onFinished = { route = "home" },
                         )
 
@@ -150,25 +159,26 @@ class MainActivity : ComponentActivity() {
                             uploadViewModel = uploadVm,
                             onBack = { route = "home" },
                             onGoBinding = {
-                                pendingUploadUri = null
+                                pendingUploadUris = emptyList()
                                 route = "pair"
                             },
                             onGoAbout = { route = "about" },
                         )
 
                         "library" -> LibraryScreen(
+                            uploadViewModel = uploadVm,
                             onBack = { route = "home" },
                             onGoTrash = { route = "trash" },
                             onSettings = { route = "settings" },
                             onUploads = { route = "uploads" },
                             onPlay = openPlayer,
-                            onGoBinding = { item ->
-                                pendingUploadUri = item.uri.toString()
+                            // 整组选片一起去绑定页；回来时按同一顺序带回
+                            onGoBinding = { items ->
+                                pendingUploadUris = items.map { it.uri.toString() }
                                 route = "pair"
                             },
-                            onQueued = { route = "uploads" },
-                            initialUploadUri = pendingUploadUri,
-                            onInitialConsumed = { pendingUploadUri = null },
+                            initialUploadUris = pendingUploadUris.takeIf { it.isNotEmpty() },
+                            onInitialConsumed = { pendingUploadUris = emptyList() },
                         )
 
                         "trash" -> TrashScreen(onBack = { route = "library" })
@@ -180,8 +190,8 @@ class MainActivity : ComponentActivity() {
 
                         "pair" -> PairingScreen(
                             uploadViewModel = uploadVm,
-                            pendingClip = pendingUploadUri != null,
-                            onBack = { route = if (pendingUploadUri != null) "library" else "home" },
+                            pendingClip = pendingUploadUris.isNotEmpty(),
+                            onBack = { route = if (pendingUploadUris.isNotEmpty()) "library" else "home" },
                             onReturnToClip = { route = "library" },
                         )
 
@@ -201,7 +211,7 @@ class MainActivity : ComponentActivity() {
                                     item = item,
                                     onBack = { route = "library" },
                                     onUpload = {
-                                        pendingUploadUri = uri
+                                        pendingUploadUris = listOf(uri)
                                         route = "library"
                                     },
                                     onExternal = {
@@ -223,7 +233,7 @@ class MainActivity : ComponentActivity() {
                             onRequestStartRecording = requestProjection,
                             onGoOnboarding = { route = "onboarding" },
                             onGoBinding = {
-                                pendingUploadUri = null
+                                pendingUploadUris = emptyList()
                                 route = "pair"
                             },
                             onGoSettings = { route = "settings" },

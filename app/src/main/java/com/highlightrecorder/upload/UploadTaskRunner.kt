@@ -239,9 +239,12 @@ class UploadTaskRunner(private val rt: UploadRuntime) {
         // hash_id 解析:上传本身不返回 file_id,按文件名从取证目录列表获取(契约 §4.3)
         val serverFileId = runCatching { uploader.resolveFileId(folder, current.fileName) }.getOrNull()
         rt.repo.markDone(taskId, serverFileId ?: fileId)
-        // 仅直接成功(未走弱确认)且用户显式开启时才删本地;弱确认路径永不删除(契约 §7/E3)
-        if (settings.deleteAfterUpload) {
+        // D-96：删除原件必须同时满足「这条任务入队时用户明确确认过删除」与
+        // 「全局开关此刻仍开着」。只在直接成功路径执行；弱确认路径永不删除（契约 §7/E3）。
+        // 历史任务（列为 null）与确认时保留的任务一律保留原件。
+        if (current.willDeleteOriginal(settings.deleteAfterUpload)) {
             runCatching { rt.deleteOriginal(current.contentUri) }
+                .onFailure { rt.log("原件删除失败，已保留: ${it.message}") }
         }
     }
 }

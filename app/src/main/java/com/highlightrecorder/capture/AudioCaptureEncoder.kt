@@ -60,6 +60,17 @@ class AudioCaptureEncoder(
     var outputFormat: MediaFormat? = null
         private set
 
+    /**
+     * 实际在采集的来源：两路都可用时等于 [source]；混音只有一路可用时是剩下的那一路
+     * （内录不可用 → 仅麦克风；麦克风不可用 → 仅设备声音）。在 [start] 后有效。
+     */
+    @Volatile
+    var effectiveSource: AudioSource = source
+        private set
+
+    private var lastInternalUsable = false
+    private var lastMicUsable = false
+
     private data class RecordChannel(
         val record: AudioRecord,
         val channels: Int,
@@ -71,6 +82,12 @@ class AudioCaptureEncoder(
     fun start() {
         check(source != AudioSource.MUTE)
         val records = buildAudioRecords()
+        effectiveSource = when {
+            // 混音退化：按实际剩下的一路如实上报（[buildAudioRecords] 记录哪一路不可用）
+            source == AudioSource.INTERNAL_AND_MIC && lastInternalUsable && !lastMicUsable -> AudioSource.INTERNAL
+            source == AudioSource.INTERNAL_AND_MIC && !lastInternalUsable && lastMicUsable -> AudioSource.MIC
+            else -> source
+        }
         val codec = MediaCodec.createEncoderByType(MIME)
         val format = MediaFormat.createAudioFormat(
             MIME, SAMPLE_RATE,
@@ -287,6 +304,8 @@ class AudioCaptureEncoder(
             AudioSource.MIC, AudioSource.INTERNAL_AND_MIC -> buildMicRecord()
             else -> null
         }
+        lastInternalUsable = internal != null
+        lastMicUsable = mic != null
         // 混音时一路不可用则退化为另一路;权限缺失等异常由上层兜底
         val out = listOfNotNull(internal, mic)
         check(out.isNotEmpty()) { "no usable audio source" }

@@ -97,6 +97,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val bufferedSeconds = RecordingService.bufferedSeconds
     val recordingStartedAtMs = RecordingService.startedAtMs
     val savedEvents = RecordingService.savedEvents
+    /** D-96：现在保存能得到的秒数（按实际缓冲，不按设定值）。 */
+    val savableSeconds = RecordingService.savableSeconds
+    /** D-96：本次采集的实际音频状态。 */
+    val captureAudio = RecordingService.captureAudio
+    /** D-96：最近一次保存的真实结果。 */
+    val lastSaved = RecordingService.lastSaved
+
+    /** D-96：录制期间悬浮球现在是否画得出来（服务按系统实际判定发布；未录制为 false）。 */
+    val overlayUsable = RecordingService.overlayUsable
 
     /** 首次启动是否已完成引导。 */
     private val prefs = app.getSharedPreferences("app", Application.MODE_PRIVATE)

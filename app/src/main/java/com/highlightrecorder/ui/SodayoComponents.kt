@@ -4,6 +4,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -22,6 +24,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.highlightrecorder.R
@@ -72,28 +75,36 @@ fun SodayoBottomBar(
         "settings" to ("设置" to onSettings),
     )
     Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp) {
-        Row(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
         ) {
-            items.forEach { (key, pair) ->
-                val (label, action) = pair
-                val on = key == current
-                Surface(
-                    color = if (on) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                    shape = RoundedCornerShape(24.dp),
-                    onClick = action,
-                ) {
-                    Text(
-                        label,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-                        color = if (on) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
-                        fontSize = 14.sp,
-                    )
+            // 四个入口平分宽度：窄屏或系统大字号下标签换行，「设置」不会被挤出屏幕。
+            // 宽度足够时每个入口仍按文字宽度显示，外观与 D-95 一致。
+            val cell = maxWidth / items.size
+            val labelPad = if (cell < 96.dp) 6.dp else 16.dp
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                items.forEach { (key, pair) ->
+                    val (label, action) = pair
+                    val on = key == current
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        Surface(
+                            modifier = Modifier.widthIn(max = cell),
+                            color = if (on) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                            shape = RoundedCornerShape(24.dp),
+                            onClick = action,
+                        ) {
+                            Text(
+                                label,
+                                modifier = Modifier.padding(horizontal = labelPad, vertical = 9.dp),
+                                textAlign = TextAlign.Center,
+                                color = if (on) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
+                                fontSize = 14.sp,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -146,3 +157,14 @@ fun formatBytesShort(bytes: Long): String {
 
 fun formatRecordedAt(ms: Long): String =
     SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+
+/** 说明行（D-96）：warning 用强调色；center=true 时居中（首页状态卡）。 */
+@Composable
+fun NoticeText(line: NoticeLine, center: Boolean = false) {
+    Text(
+        line.text,
+        style = MaterialTheme.typography.bodySmall,
+        color = if (line.warning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = if (center) androidx.compose.ui.text.style.TextAlign.Center else androidx.compose.ui.text.style.TextAlign.Start,
+    )
+}

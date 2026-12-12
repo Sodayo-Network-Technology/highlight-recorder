@@ -54,6 +54,9 @@ data class ConfirmedUploadTarget(
 /**
  * 一次手动上传请求。
  * @param clipRecordedAtMs 原片的采集/保存时刻(来自原片元数据);取不到传 null。
+ * @param deleteOriginalOnSuccess 用户在确认卡上为这批片段**逐条勾选**的「上传成功后
+ *   删除本机原件」。只有勾选了才传 true;任务会把它持久化下来,之后全局开关怎么变
+ *   都不会让这条任务删除(保留)或删除(未确认)原件。默认 false。
  */
 data class ManualUploadRequest(
     val contentUri: String,
@@ -62,6 +65,7 @@ data class ManualUploadRequest(
     val durationMs: Long?,
     val clipRecordedAtMs: Long?,
     val confirmed: ConfirmedUploadTarget,
+    val deleteOriginalOnSuccess: Boolean = false,
 )
 
 /** 未建任务的原因;三种情况分别提示,不混成「已在队列」。 */
@@ -170,6 +174,8 @@ class ManualUploadService(private val rt: ManualRuntime) {
                 updatedAt = now,
                 recordedAtSource = recordedFrom,
                 hold = null,
+                // D-96：原件去向随这次确认固定下来,不读之后才可能变化的全局开关
+                deleteOriginalOnSuccess = request.deleteOriginalOnSuccess,
             )
             if (!rt.repo.insertIfAbsent(entity)) {
                 val existing = rt.repo.byId(uploadId)
@@ -202,12 +208,12 @@ class ManualUploadService(private val rt: ManualRuntime) {
             return if (credentialRecordPresent) {
                 ManualUploadOutcome.Rejected(
                     ManualUploadReject.TARGET_UNUSABLE,
-                    "配对凭据存在但缺少可信目标身份（旧配对或解密失败）。请到「上传设置」重新配对；本次不会发送任何内容，原件保留。",
+                    "配对凭据存在但缺少可信目标身份（旧配对或解密失败）。请到「设备绑定」重新配对；本次不会发送任何内容，原件保留。",
                 )
             } else {
                 ManualUploadOutcome.Rejected(
                     ManualUploadReject.NOT_PAIRED,
-                    "尚未绑定设备。请先到「上传设置」完成配对；本次不会发送任何内容，原件保留。",
+                    "尚未绑定设备。请先到「设备绑定」完成配对；本次不会发送任何内容，原件保留。",
                 )
             }
         }

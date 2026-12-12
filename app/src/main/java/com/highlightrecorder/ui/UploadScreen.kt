@@ -22,6 +22,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -31,6 +33,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.highlightrecorder.upload.UploadSettings
 import com.highlightrecorder.upload.UploadTarget
 import com.highlightrecorder.upload.UploadWaitKind
@@ -76,13 +80,17 @@ fun UploadScreen(viewModel: UploadViewModel, onBack: () -> Unit) {
         item {
             Text(
                 when {
-                    !settings.enabled -> "自动上传关闭；保存的片段只在本机，可从片库手动上传。"
+                    !settings.enabled -> "自动上传关闭：保存的片段不会自动上传，可在片库手动选择。"
                     !settings.serverUrlValid -> "云盘地址未配置或无效；请先完成设备绑定。"
                     !pair.paired ->
                         "尚未绑定设备；请从首页或设置进入「设备绑定」。"
                     !pair.targetVerified ->
                         "已配对，但服务端没有返回可信接收位置；上传会被阻止，请重新核对岗位。"
-                    else -> "保存成功后自动上传到已绑定接收位置（${pair.targetLabel ?: "可信岗位"}）。"
+                    else -> buildString {
+                        append("保存成功后自动上传到已绑定接收位置（${pair.targetLabel ?: "可信岗位"}）。")
+                        append(if (settings.wifiOnly) "仅 Wi-Fi 上传。" else "移动网络下也会上传。")
+                        if (settings.deleteAfterUpload) append("上传成功后会删除本机原件。")
+                    }
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -104,6 +112,7 @@ fun UploadScreen(viewModel: UploadViewModel, onBack: () -> Unit) {
             TaskCard(
                 task,
                 currentTarget = currentTarget,
+                deleteAfterUploadNow = settings.deleteAfterUpload,
                 onRetry = { viewModel.retry(task.clientUploadId) },
                 onRetarget = { old, new -> viewModel.retarget(task.clientUploadId, old, new) },
                 onRemove = { viewModel.remove(task.clientUploadId) },
@@ -123,6 +132,7 @@ fun UploadScreen(viewModel: UploadViewModel, onBack: () -> Unit) {
 private fun TaskCard(
     task: UploadTaskEntity,
     currentTarget: UploadTarget?,
+    deleteAfterUploadNow: Boolean,
     onRetry: () -> Unit,
     onRetarget: (UploadTarget?, UploadTarget) -> Unit,
     onRemove: () -> Unit,
@@ -133,6 +143,18 @@ private fun TaskCard(
     var frozenOld by remember { mutableStateOf<UploadTarget?>(null) }
     var frozenNew by remember { mutableStateOf<UploadTarget?>(null) }
     val saved = task.savedTarget()
+    val context = LocalContext.current
+    // 已完成任务的原件是否还在本机：真实查询文件是否存在（不按历史开关猜）
+    var originalPresent by remember(task.clientUploadId, task.contentUri) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(task.clientUploadId, task.contentUri, task.state) {
+        if (task.state == UploadTaskEntity.STATE_DONE) {
+            originalPresent = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(android.net.Uri.parse(task.contentUri))?.use { it.read() >= 0 } ?: false
+                }.getOrDefault(false)
+            }
+        }
+    }
     // 结果不明(可能已在原目标落件)且原目标不是当前绑定:没有原目标的凭据,无法核实,
     // 因此不提供改投——改投可能造成重复上传。由用户切回原绑定后核对,或清除记录。
     val unknownResult = waitKindOf(task) == UploadWaitKind.RESULT_UNKNOWN
@@ -199,6 +221,24 @@ private fun TaskCard(
                 append(" · ${formatTime(task.recordedAt)}")
             }
             Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // D-96：每条任务如实显示发往哪里、原件会怎样
+            Text(
+                "接收位置：${targetText(saved)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            // 已完成的任务：按本机文件的真实是否存在说明（不按当时的开关推断）；
+            // 未完成的任务：按这条任务入队时确认的去向说明。
+            val originalLine = if (task.state == UploadTaskEntity.STATE_DONE) {
+                when (originalPresent) {
+                    true -> NoticeLine("原件：在本机")
+                    false -> NoticeLine("原件：已不在本机", warning = true)
+                    null -> NoticeLine("原件：正在核对本机文件…")
+                }
+            } else {
+                taskOriginalLine(task, deleteAfterUploadNow)
+            }
+            Text(originalLine.text, style = MaterialTheme.typography.bodySmall, color = if (originalLine.warning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
 
             task.lastError?.let {
                 Text(

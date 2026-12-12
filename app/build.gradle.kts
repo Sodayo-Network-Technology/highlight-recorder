@@ -14,9 +14,9 @@ android {
         applicationId = "com.highlightrecorder"
         minSdk = 26
         targetSdk = 35
-        // D-95：品牌/绑定/片库/设置产品化增量（升级路径 code 递增）
-        versionCode = 14
-        versionName = "1.3.0-d95"
+        // D-96：如实告知声音/上传/可保存长度与原件去向（升级路径 code 递增）
+        versionCode = 15
+        versionName = "1.3.1-d96"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

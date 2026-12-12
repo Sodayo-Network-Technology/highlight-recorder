@@ -66,6 +66,22 @@ class CapturePipeline(
     }
     val audioBuffer = AudioRingBuffer((settings.rewindSeconds + SLACK_SECONDS) * 1_000_000L)
 
+    /**
+     * D-96：本次采集实际在用的音频来源（供界面如实告知）。
+     * null=没有在采集音频（设置为静音、初始化失败或运行中出错）；此时 [audioUnavailableReason]
+     * 给出原因。混音退化（内录或麦克风一路不可用）时为实际剩下的那一路。
+     */
+    @Volatile
+    var effectiveAudioSource: AudioSource? = null
+        private set
+
+    @Volatile
+    var audioUnavailableReason: String? = null
+        private set
+
+    /** 已编码输出的音频包数量；为 0 时界面不得断言「已录到声音」。 */
+    val audioPacketsEmitted = java.util.concurrent.atomic.AtomicLong(0L)
+
     @Volatile
     var videoFormat: MediaFormat? = null
         private set
@@ -388,7 +404,10 @@ class CapturePipeline(
         try {
             val audio = AudioCaptureEncoder(settings.audioSource, projection)
             audio.listener = object : AudioCaptureEncoder.Listener {
-                override fun onPacket(packet: EncodedPacket) = audioBuffer.onPacket(packet)
+                override fun onPacket(packet: EncodedPacket) {
+                    audioPacketsEmitted.incrementAndGet()
+                    audioBuffer.onPacket(packet)
+                }
 
                 override fun onOutputFormat(format: MediaFormat) {
                     audioFormat = format
@@ -397,16 +416,32 @@ class CapturePipeline(
                 override fun onError(t: Throwable) {
                     FileLogger.log(TAG, "audio error, continue without audio: ${t.message}")
                     Log.w(TAG, "audio error, continue without audio", t)
-                    listener?.onAudioUnavailable("运行中音频出错: ${t.message ?: t.javaClass.simpleName}")
+                    effectiveAudioSource = null
+                    audioUnavailableReason = "运行中音频出错: ${t.message ?: t.javaClass.simpleName}"
+                    listener?.onAudioUnavailable(audioUnavailableReason!!)
                 }
             }
             audio.start()
+            effectiveAudioSource = audio.effectiveSource
+            audioUnavailableReason = null
             audioEncoder = audio
         } catch (t: Throwable) {
             FileLogger.log(TAG, "audio capture unavailable, continue muted: ${t.message}")
             Log.w(TAG, "audio capture unavailable, continue muted", t)
-            listener?.onAudioUnavailable("音频初始化失败: ${t.message ?: t.javaClass.simpleName}")
+            effectiveAudioSource = null
+            audioUnavailableReason = "音频初始化失败: ${t.message ?: t.javaClass.simpleName}"
+            listener?.onAudioUnavailable(audioUnavailableReason!!)
         }
+    }
+
+    /**
+     * 现在保存能得到的画面时长（微秒）：取最近 [windowUs] 的分片快照长度，
+     * 没有可保存的帧返回 0。以分片实际范围为准，不按设定值虚报。
+     */
+    fun savableDurationUs(windowUs: Long): Long {
+        val segs = videoBuffer.snapshot(windowUs)
+        if (segs.isEmpty()) return 0L
+        return (segs.last().endPtsUs - segs.first().startPtsUs).coerceAtLeast(0L)
     }
 
     fun stop() {

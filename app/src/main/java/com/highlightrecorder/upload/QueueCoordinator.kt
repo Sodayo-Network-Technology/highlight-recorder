@@ -241,6 +241,8 @@ class QueueCoordinator(private val rt: UploadRuntime) {
             createdAt = now,
             updatedAt = now,
             recordedAtSource = UploadTaskEntity.RECORDED_FROM_SAVE_EVENT,
+            // D-96：原件去向在入队时按当时的开关固定；之后开关怎么变都不改这条任务
+            deleteOriginalOnSuccess = settings.deleteAfterUpload,
         )
         // 1. 先入库;同 id 已存在则不覆盖既有任务
         val inserted = rt.repo.insertIfAbsent(entity)

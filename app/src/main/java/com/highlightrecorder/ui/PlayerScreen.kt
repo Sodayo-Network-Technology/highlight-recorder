@@ -113,8 +113,9 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxWidth().padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // D-96：这里不替上传承诺原件去向；去向在下一步确认卡上按真实选择说明
             Text(
-                "整段原片，原件保留在本机",
+                "整段原片 · 上传前会再次确认接收位置和原件去向",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

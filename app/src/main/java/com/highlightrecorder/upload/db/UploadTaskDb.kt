@@ -68,7 +68,23 @@ data class UploadTaskEntity(
      * 可以继续执行（排队、上传中、网络退避、已完成）时为 null。历史行为 null。
      */
     val hold: String? = null,
+    /**
+     * D-96：入队时确定的原件去向（任务级，不随之后的全局开关变化）。
+     * true=用户为这条任务明确确认了「上传成功后删除本机原件」；
+     * false=确认时保留；null=历史任务或来源不明——一律保留，绝不据此删除。
+     * 执行时还要求全局开关此刻仍为开启，见 [willDeleteOriginal]。
+     */
+    val deleteOriginalOnSuccess: Boolean? = null,
 ) {
+    /**
+     * 这条任务直接上传成功后是否删除本机原件。两个条件缺一不可：
+     * 任务自己带「已确认删除」且全局「上传成功后删除本地原件」此刻仍开着
+     * （确认后用户关闭删除要尊重关闭；历史任务 null 永远保留）。
+     * 弱确认、失败、目标不明等路径由调用方保证不走到删除。
+     */
+    fun willDeleteOriginal(deleteAfterUploadNow: Boolean): Boolean =
+        deleteOriginalOnSuccess == true && deleteAfterUploadNow
+
     companion object {
         const val STATE_QUEUED = "QUEUED"
         const val STATE_UPLOADING = "UPLOADING"
@@ -157,7 +173,7 @@ interface UploadTaskDao {
     }
 }
 
-@Database(entities = [UploadTaskEntity::class], version = 4, exportSchema = false)
+@Database(entities = [UploadTaskEntity::class], version = 5, exportSchema = false)
 abstract class UploadDatabase : RoomDatabase() {
 
     abstract fun dao(): UploadTaskDao
@@ -197,6 +213,16 @@ abstract class UploadDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * D-96：v4→v5 无损迁移。只加一列可空的 deleteOriginalOnSuccess；
+         * 旧行保持 NULL = 未确认过删除 → 历史任务一律保留原件，不回填、不改状态、不删行。
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE upload_tasks ADD COLUMN deleteOriginalOnSuccess INTEGER")
+            }
+        }
+
         @Volatile
         private var instance: UploadDatabase? = null
 
@@ -206,7 +232,7 @@ abstract class UploadDatabase : RoomDatabase() {
                 UploadDatabase::class.java,
                 "upload_tasks.db",
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build()
                 .also { instance = it }
         }

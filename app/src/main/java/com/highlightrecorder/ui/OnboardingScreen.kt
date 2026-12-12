@@ -27,7 +27,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.highlightrecorder.data.SettingsHolder
 
 /**
  * D-95 首启知情说明 + 权限引导。
@@ -41,11 +40,15 @@ import com.highlightrecorder.data.SettingsHolder
 @Composable
 fun OnboardingScreen(
     viewModel: MainViewModel,
+    uploadViewModel: UploadViewModel,
     onFinished: () -> Unit,
 ) {
     val context = LocalContext.current
     val perms by viewModel.permissions.collectAsState()
-    val rewind = SettingsHolder.current.rewindSeconds
+    val settings by viewModel.settings.collectAsState()
+    val upload by uploadViewModel.settings.collectAsState()
+    val pair by uploadViewModel.pairState.collectAsState()
+    val rewind = settings.rewindSeconds
 
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -76,12 +79,25 @@ fun OnboardingScreen(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // D-96：按真实设置说明，不写死默认音源与上传开关
                 FactRow("回录长度", "最近 $rewind 秒")
-                FactRow("声音", "设备声音（麦克风关闭）")
-                FactRow("保存方式", "轻点悬浮球，仅存本机")
-                FactRow("停止方式", "长按悬浮球，或回首页停止")
-                FactRow("自动上传", "关闭；需要时在片库手动选择")
+                FactRow("声音", audioSourceName(settings.audioSource))
+                FactRow(
+                    "保存方式",
+                    if (perms.overlay) "轻点悬浮球或首页按钮，片段存到本机" else "点首页按钮，片段存到本机",
+                )
+                FactRow(
+                    "停止方式",
+                    if (perms.overlay) "长按悬浮球，或回首页停止" else "回首页停止",
+                )
+                val policy = uploadPolicyInfo(UploadPolicyInput.of(upload, pair.paired, pair.targetVerified, pair.targetLabel))
+                FactRow("上传", policy.headline.text)
             }
+        }
+
+        // 麦克风未授权而设置里选了麦克风/混音：如实说明开始后会降级
+        plannedAudioLine(settings.audioSource, perms.mic).filter { it.warning }.forEach {
+            Text(it.text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
 
         Text("下一步由系统询问是否共享屏幕；取消或返回都不会开始采集。", style = MaterialTheme.typography.bodySmall)

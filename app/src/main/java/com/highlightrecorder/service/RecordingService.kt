@@ -22,6 +22,7 @@ import com.highlightrecorder.data.FileLogger
 import com.highlightrecorder.data.SettingsHolder
 import com.highlightrecorder.data.needsMic
 import com.highlightrecorder.overlay.OverlayManager
+import com.highlightrecorder.ui.CaptureAudioState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -59,6 +60,29 @@ class RecordingService : Service() {
         val startedAtMs = MutableStateFlow(0L)
         val savedEvents = MutableSharedFlow<SavedEvent>(extraBufferCapacity = 4)
 
+        /**
+         * D-96：现在按「保存」能得到的画面秒数（整秒）。按缓冲里实际分片范围计算：
+         * 刚开始录、缓冲不足设定长度时如实显示较小值；没有可保存的帧为 0。
+         * 与 [bufferedSeconds]（内部缓冲，可略长于回录长度）不是一回事。
+         */
+        val savableSeconds = MutableStateFlow(0)
+
+        /**
+         * D-96：本次采集实际启用的音频（服务按真实结果发布；未录制为 null）。
+         * 界面不得在缺失这份反馈时断言已录到声音。
+         */
+        val captureAudio = MutableStateFlow<CaptureAudioState?>(null)
+
+        /** D-96：最近一次保存的真实结果（成片实际时长），首页用它反馈；进程内保留最近一条。 */
+        val lastSaved = MutableStateFlow<SavedEvent?>(null)
+
+        /**
+         * D-96：录制期间悬浮球现在是否画得出来。
+         * 系统只在本次投屏会话期间放行悬浮窗，设置页读到的权限并不代表录制中的实际情况；
+         * 录制中每秒按实际判定更新，未录制为 false。
+         */
+        val overlayUsable = MutableStateFlow(false)
+
         fun startIntent(context: Context, resultCode: Int, data: Intent): Intent =
             Intent(context, RecordingService::class.java).apply {
                 action = ACTION_START
@@ -82,6 +106,7 @@ class RecordingService : Service() {
         val durationMs: Long,
         val warning: String? = null,
     )
+
 
     private var pipeline: CapturePipeline? = null
     private var projection: MediaProjection? = null
@@ -128,7 +153,7 @@ class RecordingService : Service() {
         degraded = false
         pipeline?.adjustBitrate(SettingsHolder.current.videoBitrateBps)
         pipeline?.requestKeyFrame()
-        updateNotification("高光回录运行中")
+        updateNotification("回录运行中")
         Log.i(TAG, "restored from degraded")
     }
 
@@ -189,6 +214,13 @@ class RecordingService : Service() {
         } else {
             rawSettings
         }
+        captureAudio.value = CaptureAudioState(
+            settingAtStart = rawSettings.audioSource,
+            requested = settings.audioSource,
+            effective = null,
+            unavailableReason = null,
+            packetsEmitted = 0L,
+        )
         // 分阶段打标:部分机型框架层异常 message 为 null,
         // 带阶段 + 异常类型才能从用户反馈定位问题
         var stage = "前台服务启动"
@@ -241,6 +273,7 @@ class RecordingService : Service() {
             startedAtMs.value = System.currentTimeMillis()
             startTicker()
             showOverlay()
+            publishOverlayUsable()
             degraded = false
             runCatching {
                 registerReceiver(batteryReceiver, android.content.IntentFilter().apply {
@@ -259,6 +292,7 @@ class RecordingService : Service() {
                 }
             }
             FileLogger.log(TAG, "recording started, rewind=${settings.rewindSeconds}s")
+            publishCaptureAudio(p)
             if (micFallback) {
                 updateNotification("麦克风权限缺失,已改用内部音频录制(可在设置页授权后重开)")
             }
@@ -282,8 +316,30 @@ class RecordingService : Service() {
         state.value = State.Idle
         bufferedSeconds.value = 0
         startedAtMs.value = 0L
+        savableSeconds.value = 0
+        captureAudio.value = null
+        overlayUsable.value = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    /** 悬浮球现在能否画出：按系统在本次投屏会话里的实际判定，不按设置页里的缓存权限。 */
+    private fun publishOverlayUsable() {
+        overlayUsable.value = overlay?.canDraw() == true
+    }
+
+    /** 把管线里真实的音频采集结果发布给界面（ticker 每 500ms 刷新一次）。 */
+    private fun publishCaptureAudio(p: CapturePipeline?) {
+        val prev = captureAudio.value ?: return
+        if (p == null) {
+            captureAudio.value = prev.copy(effective = null, unavailableReason = "采集已停止")
+            return
+        }
+        captureAudio.value = prev.copy(
+            effective = p.effectiveAudioSource,
+            unavailableReason = p.audioUnavailableReason,
+            packetsEmitted = p.audioPacketsEmitted.get(),
+        )
     }
 
     /** 保存最近 N 秒。快照只拷引用,编码与录制全程不中断。 */
@@ -334,9 +390,9 @@ class RecordingService : Service() {
                     this@RecordingService, video, audio, videoFormat,
                     if (audio.isEmpty()) null else audioFormat,
                 )
-                savedEvents.tryEmit(
-                    SavedEvent(result.uri.toString(), result.durationMs, saveWarning),
-                )
+                val saved = SavedEvent(result.uri.toString(), result.durationMs, saveWarning)
+                lastSaved.value = saved
+                savedEvents.tryEmit(saved)
                 // 云端上传:文件已落盘 → 任务入库 → 入队(顺序不可倒,失败不影响保存)
                 com.highlightrecorder.upload.UploadCoordinator.onClipSaved(
                     this@RecordingService, result.uri, result.sizeBytes, result.durationMs,
@@ -372,8 +428,16 @@ class RecordingService : Service() {
     private fun startTicker() {
         ticker?.cancel()
         ticker = scope.launch {
+            var tick = 0
             while (isActive) {
                 bufferedSeconds.value = ((pipeline?.videoBuffer?.bufferedDurationUs ?: 0L) / 1_000_000L).toInt()
+                // D-96：可保存长度按实际能取到的分片范围算，不用设定值冒充
+                val windowUs = SettingsHolder.current.rewindSeconds * 1_000_000L
+                savableSeconds.value = ((pipeline?.savableDurationUs(windowUs) ?: 0L) / 1_000_000L).toInt()
+                    .coerceIn(0, SettingsHolder.current.rewindSeconds)
+                publishCaptureAudio(pipeline)
+                // 悬浮球能否画出随投屏会话变化：每秒按实际判定核对一次
+                if (tick++ % 2 == 0) publishOverlayUsable()
                 checkVideoStall()
                 delay(500)
             }
@@ -421,6 +485,10 @@ class RecordingService : Service() {
     private fun fail(message: String) {
         FileLogger.log(TAG, "FAIL: $message")
         state.value = State.Error(message)
+        // 采集没有在运行：不留「正在采集」的旧反馈
+        captureAudio.value = null
+        savableSeconds.value = 0
+        overlayUsable.value = false
         updateNotification(message)
     }
 
@@ -447,7 +515,7 @@ class RecordingService : Service() {
 
     private fun startForegroundWithType(withMic: Boolean) {
         createChannel()
-        val notification = buildNotification("高光回录运行中")
+        val notification = buildNotification("回录运行中")
         if (Build.VERSION.SDK_INT >= 29) {
             val type = if (withMic) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
@@ -464,7 +532,7 @@ class RecordingService : Service() {
     private fun createChannel() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "高光回录", NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(CHANNEL_ID, "SODAYO 取证", NotificationManager.IMPORTANCE_LOW),
         )
     }
 
@@ -485,7 +553,7 @@ class RecordingService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("高光回录")
+            .setContentTitle("SODAYO 取证")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setContentIntent(openPi)

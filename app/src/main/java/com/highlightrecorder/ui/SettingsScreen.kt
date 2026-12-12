@@ -4,8 +4,9 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -70,9 +72,24 @@ fun SettingsScreen(
             }
         }
     }
+    // D-96：记住用户这次点选的音源。授权通过就保留这次选择（混音不会被改成单独麦克风）；
+    // 拒绝则保持原来的选择，并说明原因。
+    var pendingAudio by rememberSaveable { mutableStateOf<AudioSource?>(null) }
+    var micDenied by rememberSaveable { mutableStateOf(false) }
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) { granted -> if (granted) viewModel.updateSettings { it.copy(audioSource = AudioSource.MIC) } }
+    ) { granted ->
+        val chosen = pendingAudio
+        pendingAudio = null
+        if (granted && chosen != null) {
+            micDenied = false
+            viewModel.updateSettings { it.copy(audioSource = chosen) }
+        } else {
+            micDenied = true
+        }
+        viewModel.refreshPermissions()
+    }
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -122,13 +139,25 @@ fun SettingsScreen(
                 selected = settings.audioSource,
             ) { v ->
                 when {
-                    v.needsMic() && !viewModel.permissions.value.mic ->
+                    v.needsMic() && !viewModel.permissions.value.mic -> {
+                        pendingAudio = v
                         micLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
-                    else -> viewModel.updateSettings { it.copy(audioSource = v) }
+                    }
+                    else -> {
+                        micDenied = false
+                        viewModel.updateSettings { it.copy(audioSource = v) }
+                    }
                 }
             }
+            if (micDenied) {
+                Text(
+                    "未获得麦克风权限，已保持「${audioSourceName(settings.audioSource)}」。想录麦克风，请到系统设置里允许后再选。",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             Text(
-                "默认只录设备声音。内录仅 Android 10+ 且目标应用允许时有效。",
+                "内录仅 Android 10+ 且目标应用允许时有效；选了麦克风但没授权时，录制会改为只录设备声音并在首页说明。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -216,14 +245,18 @@ fun SettingsScreen(
                 Column(Modifier.weight(1f)) {
                     Text("上传成功后删除本地原件")
                     Text(
-                        "默认保留。开启后上传完成即删除本机文件，需自行确认。",
+                        "默认保留。开启后，上传成功的片段会从本机删除；失败或需人工确认的不会删除。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Switch(
                     checked = upload.deleteAfterUpload,
-                    onCheckedChange = { on -> uploadViewModel.updateSettings { it.copy(deleteAfterUpload = on) } },
+                    onCheckedChange = { on ->
+                        // D-96：打开删除选项必须让用户明确确认影响；关闭立即生效，
+                        // 已排队任务仍按各自入队时确认的去向执行。
+                        if (on) confirmDelete = true else uploadViewModel.updateSettings { it.copy(deleteAfterUpload = false) }
+                    },
                 )
             }
             if (upload.enabled && !pair.paired) {
@@ -299,6 +332,29 @@ fun SettingsScreen(
             }
         }
 
+        if (confirmDelete) {
+            AlertDialog(
+                onDismissRequest = { confirmDelete = false },
+                title = { Text("开启「上传成功后删除本地原件」？") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("开启后：之后保存并自动上传的片段，以及你在确认卡上逐次勾选确认的片段，会在上传成功后从本机删除，只保留云盘上的一份。")
+                        Text("上传失败、结果需要确认或需人工处理时不会删除。")
+                        Text("已经在排队中的片段不受这次改动影响，按它们入队时确认的去向执行。")
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmDelete = false
+                        uploadViewModel.updateSettings { it.copy(deleteAfterUpload = true) }
+                    }) { Text("确认开启", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmDelete = false }) { Text("取消") }
+                },
+            )
+        }
+
         TextButton(onClick = onGoAbout, modifier = Modifier.fillMaxWidth()) { Text("关于与许可") }
         Spacer(Modifier.height(4.dp))
         OutlinedButton(onClick = onBack, modifier = Modifier.fillMaxWidth()) { Text("返回") }
@@ -320,15 +376,16 @@ private fun Section(title: String, content: @Composable () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun <T> ChipRow(
     options: List<Pair<T, String>>,
     selected: T,
     onSelect: (T) -> Unit,
 ) {
-    Row(
+    FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         options.forEach { (value, label) ->
             FilterChip(
