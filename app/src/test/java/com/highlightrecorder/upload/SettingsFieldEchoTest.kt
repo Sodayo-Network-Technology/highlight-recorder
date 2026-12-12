@@ -1,5 +1,6 @@
 package com.highlightrecorder.upload
 
+import com.highlightrecorder.BuildConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -70,10 +71,17 @@ class SettingsFieldEchoTest {
     }
 
     @Test
-    fun serverUrlError_debugBypassPrivateHttpIsValid() {
-        // testDebugUnitTest 变体:BuildConfig.DEBUG && ALLOW_PRIVATE_BASE_URL == true,
-        // 隔离联调旁路放行 http/私网,故该地址合法、不应显示红框。
-        assertFalse(showServerUrlError("http://drive.test:15731"))
+    fun serverUrlError_privateHttpFollowsBuildVariant() {
+        // 私网 HTTP 的合法性由构建变体决定：debug 的隔离联调旁路
+        // (BuildConfig.ALLOW_PRIVATE_BASE_URL=true) 接受测试地址；rc/release 恒 false，
+        // 必须提示错误（发行红线仍是严格 HTTPS，策略本身不因本测试改动）。
+        val privateHttp = "http://drive.test:15731"
+        if (BuildConfig.ALLOW_PRIVATE_BASE_URL) {
+            assertFalse("debug 隔离联调旁路开启时该地址应合法", showServerUrlError(privateHttp))
+        } else {
+            assertTrue("rc/release 必须提示私网 HTTP 地址错误", showServerUrlError(privateHttp))
+        }
+        // 有效 HTTPS 地址在三个变体都必须合法。
         assertFalse(showServerUrlError("https://drive.example.com"))
     }
 
