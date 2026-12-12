@@ -52,6 +52,8 @@ class MainActivity : ComponentActivity() {
             com.highlightrecorder.data.FileLogger.log("MainActivity", "content view lost, remounting")
             mountContent()
         }
+        // 回到前台时顺带做一次受限鉴权探测:认证暂停的任务只在凭据重新被接受后才恢复
+        com.highlightrecorder.upload.UploadCoordinator.onForeground(this)
     }
 
     private fun mountContent() {

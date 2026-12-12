@@ -12,11 +12,21 @@ class UploadTaskRepository(private val dao: UploadTaskDao) {
     suspend fun byId(id: String): UploadTaskEntity? = dao.byId(id)
 
     /** 同一内容(sha256)已存在的最近任务;片库手动上传跨天去重用。 */
-    suspend fun bySha(sha256: String): UploadTaskEntity? = dao.bySha(sha256)
+    suspend fun bySha(sha256: String): UploadTaskEntity? = dao.listBySha(sha256).firstOrNull()
 
     suspend fun pending(): List<UploadTaskEntity> = dao.pending()
 
-    suspend fun insert(entity: UploadTaskEntity) = dao.insert(entity)
+    suspend fun byStates(states: Collection<String>): List<UploadTaskEntity> =
+        if (states.isEmpty()) emptyList() else dao.byStates(states.toList())
+
+    /**
+     * 只在主键不存在时插入;返回 false=该 id 已有任务,且既有行**原样保留**
+     * (不覆盖 DONE/进行中的状态、进度、目标快照与手动标志)。
+     */
+    suspend fun insertIfAbsent(entity: UploadTaskEntity): Boolean = dao.insert(entity) != -1L
+
+    /** 同一内容(sha256)的全部任务,新的在前。 */
+    suspend fun listBySha(sha256: String): List<UploadTaskEntity> = dao.listBySha(sha256)
 
     suspend fun delete(id: String) = dao.delete(id)
 
@@ -70,11 +80,67 @@ class UploadTaskRepository(private val dao: UploadTaskDao) {
         }
 
     suspend fun markFailed(id: String, error: String?): UploadTaskEntity? =
-        mutate(id) { it.copy(state = UploadTaskEntity.STATE_FAILED, lastError = error) }
+        mutate(id) { it.copy(state = UploadTaskEntity.STATE_FAILED, lastError = error, hold = null) }
+
+    /**
+     * 目标未验证/已变化/站点不一致等:UNRESOLVED + 原件保留 + 零 HTTP。
+     * [hold] 取 HOLD_TARGET_UNCLEAR(目标不明)或 HOLD_RESULT_UNKNOWN(上传结果未知)。
+     */
+    suspend fun markUnresolved(id: String, error: String?, hold: String): UploadTaskEntity? =
+        mutate(id) { it.copy(state = UploadTaskEntity.STATE_UNRESOLVED, lastError = error, nextRetryAt = null, hold = hold) }
 
     /** 确认不充分:保留任务/原件/凭据,不自动重传(交接 §C.3-5)。 */
     suspend fun markUnresolved(id: String, error: String?): UploadTaskEntity? =
-        mutate(id) { it.copy(state = UploadTaskEntity.STATE_UNRESOLVED, lastError = error) }
+        markUnresolved(id, error, UploadTaskEntity.HOLD_RESULT_UNKNOWN)
+
+    /**
+     * 认证拒绝(401/40020):暂停任务,**保留凭据与原件**。这是独立状态,不是网络退避——
+     * 重启、换网、Wi-Fi 切换都不会把它当普通离线任务重新上传。
+     */
+    suspend fun markAuthSuspect(id: String, attempt: Int, error: String?): UploadTaskEntity? =
+        mutate(id) {
+            it.copy(
+                state = UploadTaskEntity.STATE_AUTH_SUSPECT,
+                retryCount = attempt,
+                nextRetryAt = null,
+                lastError = error,
+                hold = UploadTaskEntity.HOLD_AUTH_SUSPECT,
+            )
+        }
+
+    /**
+     * 认证恢复(受限鉴权探测通过 / 重新配对成功 / 用户逐项重试)后继续:
+     * AUTH_SUSPECT → QUEUED,重试计数归零。其他状态不动,返回 null。
+     */
+    suspend fun releaseAuthSuspect(id: String): UploadTaskEntity? {
+        val current = dao.byId(id) ?: return null
+        if (current.state != UploadTaskEntity.STATE_AUTH_SUSPECT) return null
+        dao.update(
+            current.copy(
+                state = UploadTaskEntity.STATE_QUEUED,
+                retryCount = 0,
+                nextRetryAt = null,
+                lastError = null,
+                hold = null,
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+        return dao.byId(id)
+    }
+
+    /** 自动上传关闭:任务原样保留在队列,只记下「因关闭自动上传而未执行」。 */
+    suspend fun markAutoUploadOff(id: String): UploadTaskEntity? {
+        val current = dao.byId(id) ?: return null
+        if (current.hold == UploadTaskEntity.HOLD_AUTO_UPLOAD_OFF) return current
+        return mutate(id) { it.copy(hold = UploadTaskEntity.HOLD_AUTO_UPLOAD_OFF) }
+    }
+
+    /** 任务重新可以执行(自动上传已开启,或为手动任务):只清掉「自动上传关闭」标记。 */
+    suspend fun clearAutoUploadHold(id: String): UploadTaskEntity? {
+        val current = dao.byId(id) ?: return null
+        if (current.hold != UploadTaskEntity.HOLD_AUTO_UPLOAD_OFF) return current
+        return mutate(id) { it.copy(hold = null) }
+    }
 
     suspend fun resetForRetry(id: String) = dao.resetForRetry(id)
 

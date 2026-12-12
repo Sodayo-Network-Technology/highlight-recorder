@@ -19,7 +19,23 @@ object UploadIds {
 
     fun stableUploadId(deviceId: Long, sha256: String, recordedAtMs: Long): String {
         val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(recordedAtMs))
-        val name = "dev=$deviceId|sha=$sha256|day=$day"
+        return derive("dev=$deviceId|sha=$sha256|day=$day")
+    }
+
+    /**
+     * 同一内容送往**另一个目标**时的幂等键:在 [stableUploadId] 之上再绑定目标身份。
+     * 基础 id 已被其他目标的任务占用时使用——不能复用(会把另一目标的任务当成同一任务),
+     * 也不能随机(同内容同目标重复点击必须得到同一个 id)。同一 deviceId+内容+日期+目标
+     * 恒得同一 id。
+     */
+    fun targetScopedUploadId(deviceId: Long, sha256: String, recordedAtMs: Long, targetId: String): String =
+        derive("base=${stableUploadId(deviceId, sha256, recordedAtMs)}|target=$targetId")
+
+    /** 上传文件名里的时间戳段(设备本地时区,仅用于可读性;唯一性由 upload_id 保证)。 */
+    fun fileStamp(epochMs: Long): String =
+        SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(epochMs))
+
+    private fun derive(name: String): String {
         // 说明:RFC 4122 §4.3 的 UUIDv5 规范使用 SHA-1;此处按安全扫描要求改用 SHA-256 派生。
         // upload_id 仅为客户端确定性标识(同任务复用、跨端无需互算),SHA-256 派生同样满足且更强。
         val md = MessageDigest.getInstance("SHA-256")

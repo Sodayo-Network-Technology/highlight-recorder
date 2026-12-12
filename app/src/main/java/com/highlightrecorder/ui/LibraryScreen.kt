@@ -44,10 +44,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.highlightrecorder.data.VideoItem
 import com.highlightrecorder.data.VideoRepository
+import com.highlightrecorder.upload.AndroidUploadRuntime
+import com.highlightrecorder.upload.ConfirmedUploadTarget
 import com.highlightrecorder.upload.Deps
-import com.highlightrecorder.upload.ManualUploadDecision
-import com.highlightrecorder.upload.ManualUploadResult
-import com.highlightrecorder.upload.enqueueManualUpload
+import com.highlightrecorder.upload.ManualUploadOutcome
+import com.highlightrecorder.upload.ManualUploadReject
+import com.highlightrecorder.upload.ManualUploadRequest
+import com.highlightrecorder.upload.ManualUploadService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -126,9 +129,12 @@ fun LibraryScreen(onBack: () -> Unit, onGoTrash: () -> Unit) {
         }
     }
 
-    // 手动上传（先仅存本机、稍后从片库挑一段送往本人已配对目标）
+    // 手动上传（先仅存本机、稍后从片库挑一段送往本人已配对目标）。
+    // 弹窗打开时取一次配对快照;用户确认的就是弹窗里显示的这个目标。
+    // 入队时在临界区内重新比对:弹窗后换绑/同名不同站/解绑都不会建任务,提示重新确认。
     pendingUpload?.let { items ->
-        val snapshot = remember(items) { Deps.get(context).tokenStore.uploadSnapshot() }
+        val deps = remember(items) { Deps.get(context) }
+        val snapshot = remember(items) { deps.tokenStore.uploadSnapshot() }
         AlertDialog(
             onDismissRequest = { if (!uploadBusy) pendingUpload = null },
             title = { Text(if (items.size > 1) "上传 ${items.size} 段到网盘?" else "上传该视频到网盘?") },
@@ -138,6 +144,11 @@ fun LibraryScreen(onBack: () -> Unit, onGoTrash: () -> Unit) {
                         Text("尚未绑定设备。请先到「上传设置」完成配对；本次不会发送任何内容，原件保留。")
                     } else {
                         Text("目标：${snapshot.target.label ?: snapshot.target.id.take(12)}")
+                        Text(
+                            "站点：${snapshot.target.base}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         Spacer(Modifier.size(6.dp))
                         Text("原件保留在本机；上传进度可在「上传队列」查看。同一段不会重复入队。")
                     }
@@ -149,21 +160,39 @@ fun LibraryScreen(onBack: () -> Unit, onGoTrash: () -> Unit) {
                 } else {
                     TextButton(enabled = !uploadBusy, onClick = {
                         uploadBusy = true
+                        val confirmed = ConfirmedUploadTarget.of(snapshot.target)
                         scope.launch {
+                            val service = ManualUploadService(AndroidUploadRuntime(context, deps))
                             var queued = 0
                             var tracked = 0
                             var done = 0
+                            var changed = 0
+                            var unpaired = 0
                             var failed = 0
-                            items.forEach { item ->
-                                when (val r = enqueueManualUpload(
-                                    context, item.uri, item.name, item.sizeBytes, item.durationMs,
-                                )) {
-                                    is ManualUploadResult.Queued -> queued++
-                                    is ManualUploadResult.Failed -> failed++
-                                    is ManualUploadResult.Rejected -> when (r.decision) {
-                                        ManualUploadDecision.ALREADY_DONE -> done++
-                                        else -> tracked++
+                            var otherTargets = 0
+                            for (item in items) {
+                                val outcome = service.enqueue(
+                                    ManualUploadRequest(
+                                        contentUri = item.uri.toString(),
+                                        displayName = item.name,
+                                        sizeBytes = item.sizeBytes,
+                                        durationMs = item.durationMs,
+                                        clipRecordedAtMs = item.dateAddedSec.takeIf { it > 0L }?.times(1000L),
+                                        confirmed = confirmed,
+                                    ),
+                                )
+                                when (outcome) {
+                                    is ManualUploadOutcome.Queued -> {
+                                        queued++
+                                        if (outcome.otherTargetTaskCount > 0) otherTargets++
                                     }
+                                    is ManualUploadOutcome.AlreadyDone -> done++
+                                    is ManualUploadOutcome.AlreadyTracked -> tracked++
+                                    is ManualUploadOutcome.Rejected -> when (outcome.reason) {
+                                        ManualUploadReject.TARGET_CHANGED -> changed++
+                                        ManualUploadReject.NOT_PAIRED, ManualUploadReject.TARGET_UNUSABLE -> unpaired++
+                                    }
+                                    is ManualUploadOutcome.Failed -> failed++
                                 }
                             }
                             uploadBusy = false
@@ -173,9 +202,12 @@ fun LibraryScreen(onBack: () -> Unit, onGoTrash: () -> Unit) {
                                 if (queued > 0) add("已入队 $queued")
                                 if (tracked > 0) add("已在队列 $tracked")
                                 if (done > 0) add("已上传过 $done")
+                                if (changed > 0) add("目标已变化 $changed，未发送，请重新确认")
+                                if (unpaired > 0) add("未绑定 $unpaired，未发送")
                                 if (failed > 0) add("失败 $failed")
                             }.joinToString("，")
-                            Toast.makeText(context, parts.ifEmpty { "没有可上传的片段" }, Toast.LENGTH_LONG).show()
+                            val extra = if (otherTargets > 0) "。其中 $otherTargets 段此前已送往其他目标" else ""
+                            Toast.makeText(context, (parts.ifEmpty { "没有可上传的片段" }) + extra, Toast.LENGTH_LONG).show()
                         }
                     }) { Text(if (uploadBusy) "上传中…" else "确认上传") }
                 }

@@ -31,9 +31,10 @@ data class UploadTaskEntity(
     val sizeBytes: Long,
     /** 本地流式计算,上传前补齐;服务端复核(联调确认其复核行为)。 */
     val sha256: String? = null,
+    /** 原片的采集/保存时刻(毫秒)。来源见 [recordedAtSource];不是点击上传或重试的时刻。 */
     val recordedAt: Long,
     val durationMs: Long? = null,
-    /** QUEUED / UPLOADING / RETRY_WAIT / DONE / FAILED。 */
+    /** QUEUED / UPLOADING / RETRY_WAIT / AUTH_SUSPECT / UNRESOLVED / DONE / FAILED。 */
     val state: String = STATE_QUEUED,
     val cloudreveSessionId: String? = null,
     val uploadedBytes: Long = 0,
@@ -53,8 +54,20 @@ data class UploadTaskEntity(
     val targetLabel: String? = null,
     /** true=用户在片库显式创建的手动任务;自动上传关闭时仍可执行。 */
     val manual: Boolean = false,
+    /** 加入队列的时刻（毫秒）。 */
     val createdAt: Long,
     val updatedAt: Long,
+    /**
+     * [recordedAt] 的来源:CLIP_METADATA=原片元数据（MediaStore 加入时间）;
+     * SAVE_EVENT=保存回调时刻;ENQUEUE_FALLBACK=取不到原片元数据,只能用入队时刻。
+     * 历史行为 null（当时的 recordedAt 写的是入队时刻,语义不明）。
+     */
+    val recordedAtSource: String? = null,
+    /**
+     * 不能继续执行的原因:AUTH_SUSPECT / AUTO_UPLOAD_OFF / TARGET_UNCLEAR / RESULT_UNKNOWN;
+     * 可以继续执行（排队、上传中、网络退避、已完成）时为 null。历史行为 null。
+     */
+    val hold: String? = null,
 ) {
     companion object {
         const val STATE_QUEUED = "QUEUED"
@@ -66,14 +79,34 @@ data class UploadTaskEntity(
         /** 确认不充分(2026-10-22 交接 §C.3-5):列表可能截断,无法断言文件存在与否;
          *  不自动重传,保留任务与原件,等待人工在 UI 决定重试。 */
         const val STATE_UNRESOLVED = "UNRESOLVED"
+
+        /**
+         * 认证拒绝（HTTP 401 / 40020:撤销、冻结、权限回收,服务端不区分）。
+         * 任务暂停、凭据与原件保留;不是网络退避——重启、换网都不会把它当普通离线
+         * 任务重新上传。恢复只走:受限鉴权探测通过、用户重新配对、用户逐项操作。
+         */
+        const val STATE_AUTH_SUSPECT = "AUTH_SUSPECT"
+
+        const val RECORDED_FROM_CLIP_METADATA = "CLIP_METADATA"
+        const val RECORDED_FROM_SAVE_EVENT = "SAVE_EVENT"
+        const val RECORDED_FROM_ENQUEUE_FALLBACK = "ENQUEUE_FALLBACK"
+
+        const val HOLD_AUTH_SUSPECT = "AUTH_SUSPECT"
+        const val HOLD_AUTO_UPLOAD_OFF = "AUTO_UPLOAD_OFF"
+        const val HOLD_TARGET_UNCLEAR = "TARGET_UNCLEAR"
+        const val HOLD_RESULT_UNKNOWN = "RESULT_UNKNOWN"
     }
 }
 
 @Dao
 interface UploadTaskDao {
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insert(task: UploadTaskEntity)
+    /**
+     * 只在主键不存在时插入,已存在返回 -1 且**不改动既有行**。
+     * 不得用 REPLACE:同 id 再插入会覆盖已完成/上传中任务的目标、进度与手动标志。
+     */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insert(task: UploadTaskEntity): Long
 
     @Update
     suspend fun update(task: UploadTaskEntity)
@@ -81,17 +114,20 @@ interface UploadTaskDao {
     @Query("SELECT * FROM upload_tasks WHERE clientUploadId = :id")
     suspend fun byId(id: String): UploadTaskEntity?
 
-    /** 同一内容(sha256)已存在的任务;用于片库手动上传的跨天去重。 */
-    @Query("SELECT * FROM upload_tasks WHERE sha256 = :sha256 ORDER BY createdAt DESC LIMIT 1")
-    suspend fun bySha(sha256: String): UploadTaskEntity?
+    /** 同一内容(sha256)的全部任务,新的在前;片库手动上传按「同目标同源」去重。 */
+    @Query("SELECT * FROM upload_tasks WHERE sha256 = :sha256 ORDER BY createdAt DESC")
+    suspend fun listBySha(sha256: String): List<UploadTaskEntity>
 
     @Query("SELECT * FROM upload_tasks WHERE state IN ('QUEUED','RETRY_WAIT') ORDER BY createdAt ASC")
     suspend fun pending(): List<UploadTaskEntity>
 
+    @Query("SELECT * FROM upload_tasks WHERE state IN (:states) ORDER BY createdAt ASC")
+    suspend fun byStates(states: List<String>): List<UploadTaskEntity>
+
     @Query("SELECT * FROM upload_tasks ORDER BY createdAt DESC LIMIT 200")
     fun observeAll(): Flow<List<UploadTaskEntity>>
 
-    @Query("UPDATE upload_tasks SET state = 'QUEUED', uploadedBytes = 0, uploadedParts = 0, lastError = NULL, nextRetryAt = NULL WHERE clientUploadId = :id")
+    @Query("UPDATE upload_tasks SET state = 'QUEUED', uploadedBytes = 0, uploadedParts = 0, lastError = NULL, nextRetryAt = NULL, hold = NULL WHERE clientUploadId = :id")
     suspend fun resetForRetry(id: String)
 
     @Query("UPDATE upload_tasks SET state = 'QUEUED' WHERE state = 'UPLOADING'")
@@ -100,10 +136,11 @@ interface UploadTaskDao {
     /**
      * PATCH-APK-03：单项改投（CAS）——仅当任务不在 UPLOADING/DONE 时更新目标
      * 快照并把状态置回 QUEUED；返回 1=成功，0=状态冲突（拒绝与 worker 竞争）。
+     * 改投后任务可以继续执行,hold 一并清空;manual 等其他字段不动。
      */
     @Query(
         "UPDATE upload_tasks SET targetBase = :base, targetId = :targetId, targetLabel = :label, " +
-            "state = 'QUEUED', retryCount = 0, nextRetryAt = NULL, lastError = NULL, " +
+            "state = 'QUEUED', retryCount = 0, nextRetryAt = NULL, lastError = NULL, hold = NULL, " +
             "uploadedBytes = 0, uploadedParts = 0, updatedAt = :now " +
             "WHERE clientUploadId = :id AND state NOT IN ('UPLOADING','DONE')",
     )
@@ -120,7 +157,7 @@ interface UploadTaskDao {
     }
 }
 
-@Database(entities = [UploadTaskEntity::class], version = 3, exportSchema = false)
+@Database(entities = [UploadTaskEntity::class], version = 4, exportSchema = false)
 abstract class UploadDatabase : RoomDatabase() {
 
     abstract fun dao(): UploadTaskDao
@@ -148,6 +185,18 @@ abstract class UploadDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * D-89：v3→v4 无损迁移。只加两列可空字段,旧行保持 NULL:
+         * recordedAtSource（原片时间来源）与 hold（不能继续执行的原因）。
+         * 不回填、不改状态、不删行。
+         */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE upload_tasks ADD COLUMN recordedAtSource TEXT")
+                db.execSQL("ALTER TABLE upload_tasks ADD COLUMN hold TEXT")
+            }
+        }
+
         @Volatile
         private var instance: UploadDatabase? = null
 
@@ -157,7 +206,7 @@ abstract class UploadDatabase : RoomDatabase() {
                 UploadDatabase::class.java,
                 "upload_tasks.db",
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
                 .also { instance = it }
         }

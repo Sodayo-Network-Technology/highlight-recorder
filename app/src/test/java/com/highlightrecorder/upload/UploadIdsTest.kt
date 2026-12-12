@@ -1,6 +1,7 @@
 package com.highlightrecorder.upload
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -36,5 +37,20 @@ class UploadIdsTest {
         // 有界:≤3,超过拒绝
         assertNull(UploadIds.fileNameWithSuffix("replay-20261021_120000-ab12cd34.mp4", 1))
         assertNull(UploadIds.fileNameWithSuffix("replay-x-3.mp4", 4))
+    }
+
+    /** D-89:同一内容送往另一个目标时,id 绑定目标——确定、且与基础 id 不同。 */
+    @Test
+    fun targetScopedUploadId_isDeterministicAndDistinctPerTarget() {
+        val sha = "a".repeat(64)
+        val base = UploadIds.stableUploadId(7L, sha, 1_800_000_000_000L)
+        val b1 = UploadIds.targetScopedUploadId(7L, sha, 1_800_000_000_000L, "v1:" + "b".repeat(64))
+        val b2 = UploadIds.targetScopedUploadId(7L, sha, 1_800_000_000_000L, "v1:" + "b".repeat(64))
+        val c = UploadIds.targetScopedUploadId(7L, sha, 1_800_000_000_000L, "v1:" + "c".repeat(64))
+        assertEquals(b1, b2)
+        org.junit.Assert.assertNotEquals(base, b1)
+        org.junit.Assert.assertNotEquals(b1, c)
+        org.junit.Assert.assertEquals(36, b1.length)
+        assertTrue("file stamp is yyyyMMdd_HHmmss", Regex("""^\d{8}_\d{6}$""").matches(UploadIds.fileStamp(1_800_000_000_000L)))
     }
 }

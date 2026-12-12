@@ -2,6 +2,7 @@ package com.highlightrecorder.upload
 
 import com.highlightrecorder.upload.db.UploadTaskDao
 import com.highlightrecorder.upload.db.UploadTaskEntity
+import com.highlightrecorder.upload.testing.InMemoryUploadTaskDao
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -24,7 +25,7 @@ class UploadTaskRepositoryTest {
      */
     @Test
     fun renameIdentity_returnsReplacementToQueued_andKeepsRetryCount() = runBlocking {
-        val dao = FakeUploadTaskDao()
+        val dao = InMemoryUploadTaskDao()
         val repo = UploadTaskRepository(dao)
         dao.insert(
             task(
@@ -52,7 +53,7 @@ class UploadTaskRepositoryTest {
      */
     @Test
     fun markQueued_restoresRunnableState_keepsRetryCount() = runBlocking {
-        val dao = FakeUploadTaskDao()
+        val dao = InMemoryUploadTaskDao()
         val repo = UploadTaskRepository(dao)
         dao.insert(
             task(
@@ -71,6 +72,118 @@ class UploadTaskRepositoryTest {
         assertNull("取消恢复须清空退避时刻", restored?.nextRetryAt)
         assertEquals("取消恢复不得改 retryCount", 2, restored?.retryCount)
         assertEquals("持久化行同步更新", UploadTaskEntity.STATE_QUEUED, dao.byId("id-1")?.state)
+    }
+
+    /**
+     * D-89:同一个 id 再入库不得覆盖既有行。旧 DAO 用 REPLACE,会把已完成/上传中的
+     * 任务的目标、进度与手动标志一并覆盖掉。
+     */
+    @Test
+    fun insertIfAbsent_keepsExistingRowUntouched() = runBlocking {
+        val dao = InMemoryUploadTaskDao()
+        val repo = UploadTaskRepository(dao)
+        val done = task(id = "same-id", state = UploadTaskEntity.STATE_DONE).copy(
+            serverFileId = "srv-1",
+            uploadedBytes = 2048,
+            uploadedParts = 2,
+            targetBase = "https://a.example",
+            targetId = "v1:" + "a".repeat(64),
+            manual = true,
+        )
+        assertTrue(repo.insertIfAbsent(done))
+        val before = dao.byId("same-id")
+
+        val second = done.copy(
+            state = UploadTaskEntity.STATE_QUEUED,
+            serverFileId = null,
+            uploadedBytes = 0,
+            uploadedParts = 0,
+            targetBase = "https://b.example",
+            targetId = "v1:" + "b".repeat(64),
+            manual = false,
+        )
+        assertEquals("insert must be refused for an existing id", false, repo.insertIfAbsent(second))
+
+        assertEquals("existing row unchanged", before, dao.byId("same-id"))
+        assertEquals(UploadTaskEntity.STATE_DONE, dao.byId("same-id")?.state)
+    }
+
+    /** D-89:认证暂停是独立状态;恢复只对 AUTH_SUSPECT 生效,其他状态不动。 */
+    @Test
+    fun authSuspect_isDistinctFromBackoff_andOnlyReleasesPausedRows() = runBlocking {
+        val dao = InMemoryUploadTaskDao()
+        val repo = UploadTaskRepository(dao)
+        dao.insert(task(id = "p", state = UploadTaskEntity.STATE_QUEUED, retryCount = 1))
+        dao.insert(task(id = "net", state = UploadTaskEntity.STATE_QUEUED))
+        val t0 = System.currentTimeMillis()
+        repo.markRetryWait("net", 2, t0 + 60_000L, "timeout")
+
+        val paused = repo.markAuthSuspect("p", attempt = 2, error = "device revoked")
+        assertEquals(UploadTaskEntity.STATE_AUTH_SUSPECT, paused?.state)
+        assertEquals(UploadTaskEntity.HOLD_AUTH_SUSPECT, paused?.hold)
+        assertEquals("auth pause has no backoff time", null, paused?.nextRetryAt)
+        assertEquals(2, paused?.retryCount)
+
+        val backoff = dao.byId("net")!!
+        assertEquals(UploadTaskEntity.STATE_RETRY_WAIT, backoff.state)
+        assertEquals("network backoff has no hold", null, backoff.hold)
+        assertEquals(t0 + 60_000L, backoff.nextRetryAt)
+
+        assertEquals(listOf("p"), repo.byStates(listOf(UploadTaskEntity.STATE_AUTH_SUSPECT)).map { it.clientUploadId })
+        assertEquals("paused rows are not pending", listOf("net"), repo.pending().map { it.clientUploadId })
+
+        assertEquals("a non-paused row is not released", null, repo.releaseAuthSuspect("net"))
+        val released = repo.releaseAuthSuspect("p")
+        assertEquals(UploadTaskEntity.STATE_QUEUED, released?.state)
+        assertEquals(null, released?.hold)
+        assertEquals(null, released?.lastError)
+        assertEquals(0, released?.retryCount)
+        assertEquals("releasing twice does nothing", null, repo.releaseAuthSuspect("p"))
+    }
+
+    /** D-89:目标不明与结果未知分别落 hold;改投清 hold、保留 manual 等字段。 */
+    @Test
+    fun unresolvedHolds_areRecordedSeparately_andRetargetClearsHoldButKeepsManual() = runBlocking {
+        val dao = InMemoryUploadTaskDao()
+        val repo = UploadTaskRepository(dao)
+        dao.insert(task(id = "t", state = UploadTaskEntity.STATE_QUEUED))
+        dao.insert(task(id = "r", state = UploadTaskEntity.STATE_QUEUED))
+
+        assertEquals(UploadTaskEntity.HOLD_TARGET_UNCLEAR, repo.markUnresolved("t", "target changed", UploadTaskEntity.HOLD_TARGET_UNCLEAR)?.hold)
+        assertEquals(UploadTaskEntity.HOLD_RESULT_UNKNOWN, repo.markUnresolved("r", "insufficient list")?.hold)
+
+        val target = com.highlightrecorder.upload.UploadTarget("https://b.example", "v1:" + "b".repeat(64), "B")
+        assertEquals(true, repo.retarget("r", target))
+        val retargeted = dao.byId("r")!!
+        assertEquals(UploadTaskEntity.STATE_QUEUED, retargeted.state)
+        assertEquals(null, retargeted.hold)
+        assertEquals(null, retargeted.lastError)
+        assertEquals("https://b.example", retargeted.targetBase)
+
+        repo.markUploading("t")
+        assertEquals("a row being uploaded cannot be retargeted", false, repo.retarget("t", target))
+        assertEquals(UploadTaskEntity.HOLD_TARGET_UNCLEAR, dao.byId("t")?.hold)
+    }
+
+    /** D-89:自动上传关闭只打标记,不改状态、不算尝试、不写错误;可执行时标记清除。 */
+    @Test
+    fun autoUploadOff_marksHoldWithoutTouchingStateOrAttempts() = runBlocking {
+        val dao = InMemoryUploadTaskDao()
+        val repo = UploadTaskRepository(dao)
+        dao.insert(task(id = "a", state = UploadTaskEntity.STATE_QUEUED, retryCount = 4))
+
+        val parked = repo.markAutoUploadOff("a")
+        assertEquals(UploadTaskEntity.STATE_QUEUED, parked?.state)
+        assertEquals(UploadTaskEntity.HOLD_AUTO_UPLOAD_OFF, parked?.hold)
+        assertEquals(4, parked?.retryCount)
+        assertEquals(null, parked?.lastError)
+        assertEquals("idempotent", parked, repo.markAutoUploadOff("a"))
+
+        val resumed = repo.clearAutoUploadHold("a")
+        assertEquals(null, resumed?.hold)
+        assertEquals(UploadTaskEntity.STATE_QUEUED, resumed?.state)
+        val unchanged = repo.clearAutoUploadHold("a")
+        assertEquals("clearing twice changes nothing", resumed, unchanged)
     }
 
     private fun task(
@@ -93,96 +206,4 @@ class UploadTaskRepositoryTest {
         createdAt = 1_000L,
         updatedAt = 1_000L,
     )
-
-    private class FakeUploadTaskDao : UploadTaskDao {
-
-        private val rows = LinkedHashMap<String, UploadTaskEntity>()
-        private val state = MutableStateFlow<List<UploadTaskEntity>>(emptyList())
-
-        private fun publish() {
-            state.value = rows.values.toList()
-        }
-
-        override suspend fun insert(task: UploadTaskEntity) {
-            rows[task.clientUploadId] = task
-            publish()
-        }
-
-        override suspend fun update(task: UploadTaskEntity) {
-            rows[task.clientUploadId] = task
-            publish()
-        }
-
-        override suspend fun byId(id: String): UploadTaskEntity? = rows[id]
-
-        override suspend fun bySha(sha256: String): UploadTaskEntity? =
-            rows.values.filter { it.sha256 == sha256 }.maxByOrNull { it.createdAt }
-
-        override suspend fun pending(): List<UploadTaskEntity> =
-            rows.values
-                .filter {
-                    it.state == UploadTaskEntity.STATE_QUEUED ||
-                        it.state == UploadTaskEntity.STATE_RETRY_WAIT
-                }
-                .sortedBy { it.createdAt }
-
-        override fun observeAll(): Flow<List<UploadTaskEntity>> = state
-
-        override suspend fun resetForRetry(id: String) {
-            val row = rows[id] ?: return
-            rows[id] = row.copy(
-                state = UploadTaskEntity.STATE_QUEUED,
-                uploadedBytes = 0,
-                uploadedParts = 0,
-                lastError = null,
-                nextRetryAt = null,
-            )
-            publish()
-        }
-
-        override suspend fun resetStuck() {
-            rows.replaceAll { _, row ->
-                if (row.state == UploadTaskEntity.STATE_UPLOADING) {
-                    row.copy(state = UploadTaskEntity.STATE_QUEUED)
-                } else {
-                    row
-                }
-            }
-            publish()
-        }
-
-        override suspend fun retarget(
-            id: String,
-            base: String,
-            targetId: String,
-            label: String?,
-            now: Long,
-        ): Int {
-            val row = rows[id] ?: return 0
-            if (row.state == UploadTaskEntity.STATE_UPLOADING ||
-                row.state == UploadTaskEntity.STATE_DONE
-            ) {
-                return 0
-            }
-            rows[id] = row.copy(
-                targetBase = base,
-                targetId = targetId,
-                targetLabel = label,
-                state = UploadTaskEntity.STATE_QUEUED,
-                retryCount = 0,
-                nextRetryAt = null,
-                lastError = null,
-                uploadedBytes = 0,
-                uploadedParts = 0,
-                updatedAt = now,
-            )
-            publish()
-            return 1
-        }
-
-        override suspend fun delete(id: String) {
-            rows.remove(id)
-            publish()
-        }
-    }
 }

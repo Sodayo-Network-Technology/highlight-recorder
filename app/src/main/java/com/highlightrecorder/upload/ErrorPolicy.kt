@@ -1,5 +1,7 @@
 package com.highlightrecorder.upload
 
+import com.highlightrecorder.upload.db.UploadTaskEntity
+
 /**
  * 上传失败处置(契约 v2.2 FINAL §1 三维度决策表 + §7 重试规则)。
  */
@@ -135,7 +137,7 @@ object WeakConfirm {
  */
 fun authSuspectUserMessage(diagnostic: String): String =
     "设备可能被撤销或账号被冻结。请到「设置 → 重新配对」，重新配对成功后会自动继续上传；" +
-        "权限恢复后，下次打开 App 也会自动继续上传。（${diagnostic}）"
+        "权限恢复后，回到 App 或下次打开时会自动复查并继续上传。（${diagnostic}）"
 
 /**
  * 队列卡片状态副标题（纯函数，可单测）。
@@ -153,4 +155,22 @@ fun queueStateSubtitle(state: String, nextRetryAt: Long?, retryCount: Int): Stri
     state == "RETRY_WAIT" -> "认证已暂停"
     state == "UNRESOLVED" -> "需点重试确认"
     else -> ""
+}
+
+/**
+ * 队列卡片状态副标题:按任务的持久化分类([waitKindOf])给出等待原因。
+ * 五种等待原因各自一句,互不混用。
+ */
+fun queueStateSubtitle(task: UploadTaskEntity): String {
+    val kind = waitKindOf(task)
+    val count = task.retryCount
+    return when (kind) {
+        UploadWaitKind.NETWORK_BACKOFF ->
+            if (count > 0) "等待网络重试 · 已重试 $count 次" else "等待网络重试"
+        UploadWaitKind.AUTH_SUSPECT -> "设备可能已撤销，或账号被冻结、权限已回收；凭据与原件已保留"
+        UploadWaitKind.AUTO_UPLOAD_OFF -> "「保存后自动上传」已关闭；开启后继续，或从片库手动上传"
+        UploadWaitKind.TARGET_UNCLEAR -> "未发送任何内容；需确认上传目标"
+        UploadWaitKind.RESULT_UNKNOWN -> "是否已落件尚不确定；未自动重传"
+        UploadWaitKind.RUNNABLE, UploadWaitKind.FAILED, UploadWaitKind.DONE -> ""
+    }
 }

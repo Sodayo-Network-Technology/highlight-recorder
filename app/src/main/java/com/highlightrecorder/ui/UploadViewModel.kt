@@ -5,13 +5,24 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.highlightrecorder.data.SettingsCorruptionSignal
 import com.highlightrecorder.data.SettingsResetNoticeController
+import com.highlightrecorder.upload.AndroidUploadRuntime
+import com.highlightrecorder.upload.AuthProbeOutcome
 import com.highlightrecorder.upload.BaseUrlValidator
 import com.highlightrecorder.upload.Deps
+import com.highlightrecorder.upload.LandedCheck
+import com.highlightrecorder.upload.RetargetDecision
 import com.highlightrecorder.upload.UploadCoordinator
 import com.highlightrecorder.upload.UploadScheduler
 import com.highlightrecorder.upload.UploadSettings
 import com.highlightrecorder.upload.UploadSettingsUpdateResult
-import com.highlightrecorder.upload.savedTarget
+import com.highlightrecorder.upload.UploadTarget
+import com.highlightrecorder.upload.UploadWaitKind
+import com.highlightrecorder.upload.RetryResult
+import com.highlightrecorder.upload.RetargetResult
+import com.highlightrecorder.upload.RetargetService
+import com.highlightrecorder.upload.checkLanded
+import com.highlightrecorder.upload.decideRetarget
+import com.highlightrecorder.upload.waitKindOf
 import com.highlightrecorder.upload.auth.DevicePairingClient
 import com.highlightrecorder.upload.db.UploadTaskEntity
 import kotlinx.coroutines.CancellationException
@@ -138,6 +149,10 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
                 if (old.wifiOnly != next.wifiOnly) {
                     UploadCoordinator.onWifiOnlyChanged(getApplication(), next.wifiOnly)
                 }
+                // 重新开启自动上传:此前因关闭而停在队列里的自动任务当场恢复调度
+                if (!old.enabled && next.enabled) {
+                    UploadCoordinator.onAutoUploadEnabled(getApplication())
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -148,59 +163,76 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 当前配对的可信目标（未配对/旧配对缺身份 = null）。UI 用于展示改投目标。 */
-    fun currentTarget(): com.highlightrecorder.upload.UploadTarget? =
-        deps.tokenStore.uploadSnapshot()?.target
+    fun currentTarget(): UploadTarget? = deps.tokenStore.uploadSnapshot()?.target
 
-    /** 改投提示（单项确认结果；null=无）。 */
+    /** 队列页逐项操作的提示（结果；null=无）。 */
     private val _retargetNotice = MutableStateFlow<String?>(null)
     val retargetNotice: StateFlow<String?> = _retargetNotice
 
     fun clearRetargetNotice() { _retargetNotice.value = null }
 
+    private fun notice(text: String) { _retargetNotice.value = text }
+
+    private val taskActions by lazy {
+        RetargetService(AndroidUploadRuntime(getApplication(), deps), deps.uploadMutex)
+    }
+
     /**
-     * PATCH-APK-03b：单项确认改投。UI 把弹窗当时**冻结**的旧/新目标传进来，
-     * 在 uploadMutex 内重读任务与当前绑定后校验：绑定已变、任务被其他路径
-     * 改动、上传中/已完成一律拒绝——绝不把用户看到的目标替换成更新绑定。
+     * 单项确认改投。UI 把弹窗当时**冻结**的旧/新目标传进来。全部规则在
+     * [RetargetService]:绑定已变、任务被其他路径改动、上传中/已完成一律拒绝;
+     * 新目标就是原目标时不改写快照、不新建任务;结果不明的任务先在原目标核实
+     * 是否已落件,防改投造成重复。没有整队改投。
      */
-    fun retarget(id: String, expectedOld: com.highlightrecorder.upload.UploadTarget?, confirmedNew: com.highlightrecorder.upload.UploadTarget) {
+    fun retarget(id: String, expectedOld: UploadTarget?, confirmedNew: UploadTarget) {
         viewModelScope.launch {
-            val ok = deps.uploadMutex.withLock {
-                val task = deps.repo.byId(id) ?: return@withLock false
-                val actualOld = task.savedTarget()
-                val cur = deps.tokenStore.uploadSnapshot()?.target
-                if (!com.highlightrecorder.upload.canRetarget(
-                        taskState = task.state,
-                        expectedOld = expectedOld,
-                        actualOld = actualOld,
-                        confirmedNew = confirmedNew,
-                        currentTarget = cur,
-                    )
-                ) {
-                    return@withLock false
-                }
-                deps.repo.retarget(id, confirmedNew)
-            }
-            if (ok) {
-                UploadScheduler.enqueue(getApplication(), id, deps.settingsRepo.snapshot().wifiOnly)
-                _retargetNotice.value = "已按确认目标重新入队"
-            } else {
-                _retargetNotice.value = "任务或绑定已变化，未改投；请刷新后重新确认"
-            }
+            notice(
+                when (val r = taskActions.retarget(id, expectedOld, confirmedNew)) {
+                    RetargetResult.NotFound -> "任务已不存在，未改投"
+                    RetargetResult.UploadingOrDone -> "这一段正在上传或已上传，未改投"
+                    RetargetResult.Changed -> "任务或绑定已变化，未改投；请刷新后重新确认"
+                    is RetargetResult.SameTarget -> sameTargetText(r)
+                    is RetargetResult.LandedMarkedDone -> "已在原目标找到这一段，已标记为已上传；未改投，也没有重复上传"
+                    is RetargetResult.CannotVerify -> "无法确认这一段是否已在原目标落件（${r.reason}）；为避免重复上传，未改投"
+                    is RetargetResult.Retargeted ->
+                        if (r.verifiedNotLanded) "已在原目标确认未落件，已按新目标重新入队" else "已按确认目标重新入队"
+                },
+            )
         }
     }
 
-    /** 手动重试:重置状态后重新入队(服务端幂等键不变)。
-     *  PATCH-APK-03b：上传中/已完成不得被重试路径回退。 */
+    private fun sameTargetText(r: RetargetResult.SameTarget): String = when (r) {
+        RetargetResult.SameTarget.Requeued -> "目标没有变化，已按原任务重新排队"
+        is RetargetResult.SameTarget.AuthResumed -> authText(AuthProbeOutcome.ACCEPTED, r.released)
+        RetargetResult.SameTarget.AuthTargetDiffers -> authText(AuthProbeOutcome.ACCEPTED, 0)
+        is RetargetResult.SameTarget.AuthStillPaused -> authText(r.outcome, 0)
+        RetargetResult.SameTarget.AuthNothing -> "没有需要恢复的暂停任务"
+    }
+
+    private fun authText(outcome: AuthProbeOutcome, released: Int): String = when (outcome) {
+        AuthProbeOutcome.ACCEPTED ->
+            if (released > 0) "凭据已通过验证，继续上传 $released 项" else "凭据已通过验证，但这一段的目标与当前绑定不同；请逐项确认改投"
+        AuthProbeOutcome.REJECTED_AUTH -> "凭据仍被拒绝（设备可能已撤销，或账号被冻结、权限已回收），未上传"
+        AuthProbeOutcome.NO_BINDING -> "尚未绑定设备，未上传；请先完成配对"
+        AuthProbeOutcome.TARGET_INVALID -> "当前配对缺少可信目标，未上传；请重新配对"
+        AuthProbeOutcome.NETWORK_ERROR, AuthProbeOutcome.REJECTED_OTHER -> "暂时无法验证凭据（网络或其他错误），这一段仍保持暂停"
+    }
+
+    /**
+     * 手动重试:重置状态后重新入队(服务端幂等键不变)。上传中/已完成不得被重试路径回退;
+     * 认证暂停的任务不走直接上传:「重试」=受限鉴权探测,凭据被接受才恢复。
+     */
     fun retry(id: String) {
         viewModelScope.launch {
-            val task = deps.repo.byId(id) ?: return@launch
-            if (task.state == UploadTaskEntity.STATE_UPLOADING ||
-                task.state == UploadTaskEntity.STATE_DONE
-            ) {
-                return@launch
-            }
-            deps.repo.resetForRetry(id)
-            UploadScheduler.enqueue(getApplication(), id, deps.settingsRepo.snapshot().wifiOnly)
+            notice(
+                when (val r = taskActions.retry(id)) {
+                    RetryResult.NotFound, RetryResult.Ignored -> return@launch
+                    RetryResult.Requeued -> "已重新排队"
+                    is RetryResult.AuthResumed -> authText(AuthProbeOutcome.ACCEPTED, r.released)
+                    RetryResult.AuthTargetDiffers -> authText(AuthProbeOutcome.ACCEPTED, 0)
+                    is RetryResult.AuthStillPaused -> authText(r.outcome, 0)
+                    RetryResult.AuthNothing -> "没有需要恢复的暂停任务"
+                },
+            )
         }
     }
 
@@ -217,13 +249,17 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
         private const val SETTINGS_SAVE_ERROR = "设置未能保存：存储不可写，请检查手机存储空间后重试"
         private const val SETTINGS_READ_ERROR = "设置读取失败：存储不可用，已回退默认配置"
 
-        fun stateLabel(state: String): String = when (state) {
-            UploadTaskEntity.STATE_QUEUED -> "排队中"
-            UploadTaskEntity.STATE_UPLOADING -> "上传中"
-            UploadTaskEntity.STATE_RETRY_WAIT -> "等待重试"
-            UploadTaskEntity.STATE_DONE -> "已上传"
-            UploadTaskEntity.STATE_UNRESOLVED -> "待人工确认"
-            else -> "失败"
+        /** 状态文案按持久化的状态与 hold 字段分类,不按 nextRetryAt 猜。 */
+        fun stateLabel(task: UploadTaskEntity): String = when (waitKindOf(task)) {
+            UploadWaitKind.DONE -> "已上传"
+            UploadWaitKind.FAILED -> "失败"
+            UploadWaitKind.AUTH_SUSPECT -> "认证已暂停"
+            UploadWaitKind.AUTO_UPLOAD_OFF -> "自动上传已关闭"
+            UploadWaitKind.TARGET_UNCLEAR -> "需确认目标"
+            UploadWaitKind.RESULT_UNKNOWN -> "需确认结果"
+            UploadWaitKind.NETWORK_BACKOFF -> "自动重试中"
+            UploadWaitKind.RUNNABLE ->
+                if (task.state == UploadTaskEntity.STATE_UPLOADING) "上传中" else "排队中"
         }
     }
 }

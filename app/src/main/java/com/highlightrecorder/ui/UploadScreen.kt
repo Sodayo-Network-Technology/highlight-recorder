@@ -33,8 +33,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.highlightrecorder.upload.UploadSettings
 import com.highlightrecorder.upload.UploadTarget
+import com.highlightrecorder.upload.UploadWaitKind
 import com.highlightrecorder.upload.queueStateSubtitle
 import com.highlightrecorder.upload.savedTarget
+import com.highlightrecorder.upload.waitKindOf
 import com.highlightrecorder.upload.db.UploadTaskEntity
 
 /** 上传队列:任务状态一览(管理层可一眼看出谁没传),支持手动重试与清除记录。 */
@@ -124,10 +126,16 @@ private fun TaskCard(
     var frozenOld by remember { mutableStateOf<UploadTarget?>(null) }
     var frozenNew by remember { mutableStateOf<UploadTarget?>(null) }
     val saved = task.savedTarget()
+    // 结果不明(可能已在原目标落件)且原目标不是当前绑定:没有原目标的凭据,无法核实,
+    // 因此不提供改投——改投可能造成重复上传。由用户切回原绑定后核对,或清除记录。
+    val unknownResult = waitKindOf(task) == UploadWaitKind.RESULT_UNKNOWN
+    val unverifiableResult = unknownResult && currentTarget != null &&
+        (saved == null || !saved.matches(currentTarget))
     // 目标未验证/已变化且不在上传中/已完成 → 提供逐项确认改投
     val needsRetarget = task.state != UploadTaskEntity.STATE_DONE &&
         task.state != UploadTaskEntity.STATE_UPLOADING &&
         currentTarget != null &&
+        !unverifiableResult &&
         (saved == null || !saved.matches(currentTarget))
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -145,20 +153,21 @@ private fun TaskCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                // P0-B：状态区分四类（GPT 6961327400）——系统计划重试/认证暂停/
-                // 需人工确认/排队。RETRY_WAIT 按 nextRetryAt 是否为空分裂：
-                // 非空=系统重试中；空=认证暂停（AUTH_SUSPECT 保留 Token 无系统重试）
-                val (label, color) = when {
-                    task.state == UploadTaskEntity.STATE_DONE -> "已上传" to MaterialTheme.colorScheme.primary
-                    task.state == UploadTaskEntity.STATE_FAILED -> "失败" to MaterialTheme.colorScheme.error
-                    task.state == UploadTaskEntity.STATE_UPLOADING -> "上传中" to MaterialTheme.colorScheme.tertiary
-                    task.state == UploadTaskEntity.STATE_RETRY_WAIT && task.nextRetryAt != null ->
-                        "自动重试中" to MaterialTheme.colorScheme.tertiary
-                    task.state == UploadTaskEntity.STATE_RETRY_WAIT ->
-                        "认证已暂停" to MaterialTheme.colorScheme.error
-                    task.state == UploadTaskEntity.STATE_UNRESOLVED ->
-                        "需重试确认" to MaterialTheme.colorScheme.error
-                    else -> "排队中" to MaterialTheme.colorScheme.onSurfaceVariant
+                // 状态与颜色按持久化的 state/hold 分类(五种等待原因彼此独立)
+                val (label, color) = when (waitKindOf(task)) {
+                    UploadWaitKind.DONE -> "已上传" to MaterialTheme.colorScheme.primary
+                    UploadWaitKind.FAILED -> "失败" to MaterialTheme.colorScheme.error
+                    UploadWaitKind.AUTH_SUSPECT -> "认证已暂停" to MaterialTheme.colorScheme.error
+                    UploadWaitKind.TARGET_UNCLEAR -> "需确认目标" to MaterialTheme.colorScheme.error
+                    UploadWaitKind.RESULT_UNKNOWN -> "需确认结果" to MaterialTheme.colorScheme.error
+                    UploadWaitKind.AUTO_UPLOAD_OFF -> "自动上传已关闭" to MaterialTheme.colorScheme.onSurfaceVariant
+                    UploadWaitKind.NETWORK_BACKOFF -> "自动重试中" to MaterialTheme.colorScheme.tertiary
+                    UploadWaitKind.RUNNABLE ->
+                        if (task.state == UploadTaskEntity.STATE_UPLOADING) {
+                            "上传中" to MaterialTheme.colorScheme.tertiary
+                        } else {
+                            "排队中" to MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                 }
                 Text(label, color = color, style = MaterialTheme.typography.labelLarge)
             }
@@ -174,10 +183,10 @@ private fun TaskCard(
                     append(" · 已传 $progress")
                     task.totalParts?.let { append("(${task.uploadedParts}/$it 片)") }
                 }
-                // P0-B：不再显示具体重试时刻——repo 的 nextRetryAt（1s→64s+jitter）
+                // 不再显示具体重试时刻——repo 的 nextRetryAt（1s→64s+jitter）
                 // 与 WorkManager 真实指数退避（30s 起）不一致，显示确定时间是误导源；
-                // 改为次数进度（queueStateSubtitle）由状态行呈现
-                queueStateSubtitle(task.state, task.nextRetryAt, task.retryCount).takeIf { it.isNotEmpty() }?.let {
+                // 改为次数进度由状态行呈现
+                queueStateSubtitle(task).takeIf { it.isNotEmpty() }?.let {
                     append(" · $it")
                 }
                 append(" · ${formatTime(task.recordedAt)}")
@@ -194,12 +203,24 @@ private fun TaskCard(
                 )
             }
 
+            if (unverifiableResult) {
+                Text(
+                    "这一段是否已在原目标落件尚不确定，而原目标不是当前绑定，无法核实，所以不提供改投。" +
+                        "切回原目标的绑定后点「重试」即可核对；也可以清除这条记录（不会删除本地录像）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // 可逐项重试的状态;认证暂停的「重试」=受限鉴权探测,不直接上传。
+                // 上传中/已完成不提供重试
                 if (task.state in listOf(
                         UploadTaskEntity.STATE_FAILED,
                         UploadTaskEntity.STATE_RETRY_WAIT,
                         UploadTaskEntity.STATE_QUEUED,
                         UploadTaskEntity.STATE_UNRESOLVED,
+                        UploadTaskEntity.STATE_AUTH_SUSPECT,
                     )
                 ) {
                     TextButton(onClick = onRetry) { Text("重试") }
@@ -218,18 +239,25 @@ private fun TaskCard(
 
     val newTarget = frozenNew
     if (confirmRetarget && newTarget != null) {
-        // PATCH-APK-03b：只用弹窗冻结的旧/新目标；展示含 base（同 label 不同站可区分）。
+        // 只用弹窗冻结的旧/新目标；展示含 base（同 label 不同站可区分）
         AlertDialog(
             onDismissRequest = { confirmRetarget = false },
             title = { Text("确认改投上传目标?") },
             text = {
+                // 结果不明的任务只有原目标仍是当前绑定时才会走到这里(见 unverifiableResult):
+                // 服务层会先在原目标核实,查不到结论就不改投
+                val explainLandedCheck = waitKindOf(task) == UploadWaitKind.RESULT_UNKNOWN
                 Text(
                     buildString {
                         append("原目标：")
                         append(targetText(frozenOld))
                         append("\n新目标：")
                         append(targetText(newTarget))
-                        append("\n\n仅该项会重新入队；其他任务保持不变。")
+                        if (explainLandedCheck) {
+                            append("\n\n这一段是否已在原目标落件尚不确定。确认后会先在原目标核实：已落件则标记为已上传、不再上传；确认未落件才改投。查不到结论时不会改投。")
+                        } else {
+                            append("\n\n仅该项会重新入队；其他任务保持不变。")
+                        }
                     },
                 )
             },

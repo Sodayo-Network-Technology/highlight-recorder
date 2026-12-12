@@ -123,6 +123,108 @@ fun canRetarget(
     return confirmedNew.matches(currentTarget)
 }
 
+/** 单项改投的逐项判定。每一项都只针对**这一条任务**,不存在整队改投。 */
+sealed interface RetargetDecision {
+    /** 上传中或已完成:不得改写。 */
+    object UploadingOrDone : RetargetDecision
+
+    /** 弹窗时看到的旧目标与任务当前快照不一致:任务被其他路径改动过,拒绝。 */
+    object ExpectationMismatch : RetargetDecision
+
+    /** 弹窗时确认的新目标已不是当前绑定:拒绝,让用户重新确认。 */
+    object BindingChanged : RetargetDecision
+
+    /** 新目标就是任务原来的目标:不改写快照,按原任务继续(重试/恢复)。 */
+    object SameTarget : RetargetDecision
+
+    /** 任务结果不明(可能已落件):改投前必须先在原目标核实,否则可能重复上传。 */
+    object NeedsLandedCheck : RetargetDecision
+
+    /** 可以改投到用户确认的新目标。 */
+    object Allow : RetargetDecision
+}
+
+/**
+ * 逐项改投判定。顺序有意义:先排除不可改写的状态,再排除「用户看到的和现在
+ * 不一致」的两种情况,然后识别「同一目标」,最后看是否需要先核实落件。
+ */
+fun decideRetarget(
+    task: UploadTaskEntity,
+    expectedOld: UploadTarget?,
+    confirmedNew: UploadTarget,
+    currentTarget: UploadTarget?,
+): RetargetDecision {
+    if (task.state == UploadTaskEntity.STATE_UPLOADING || task.state == UploadTaskEntity.STATE_DONE) {
+        return RetargetDecision.UploadingOrDone
+    }
+    val actualOld = task.savedTarget()
+    if (confirmedNew.matches(actualOld)) return RetargetDecision.SameTarget
+    val oldMatches = if (expectedOld == null) actualOld == null else expectedOld.matches(actualOld)
+    if (!oldMatches) return RetargetDecision.ExpectationMismatch
+    if (!confirmedNew.valid() || !confirmedNew.matches(currentTarget)) return RetargetDecision.BindingChanged
+    if (waitKindOf(task) == UploadWaitKind.RESULT_UNKNOWN) return RetargetDecision.NeedsLandedCheck
+    return RetargetDecision.Allow
+}
+
+/** 改投前的落件核实结果。 */
+sealed interface LandedCheck {
+    /** 原目标已有同名且大小一致的文件:这一段已经落件,不应再上传。 */
+    data class Landed(val fileId: String) : LandedCheck
+
+    /** 原目标列表完整且没有这一段:可以安全改投。 */
+    object NotLanded : LandedCheck
+
+    /** 无法得出结论:不得改投(保留任务,交由用户处理)。 */
+    data class CannotVerify(val reason: String) : LandedCheck
+}
+
+/**
+ * 落件核实的纯判定:在**原目标**的目录列表里按精确文件名与大小找这一段。
+ * 只有「原目标就是当前绑定的目标」才查得到——否则我们没有原目标的凭据。
+ */
+fun judgeLanded(
+    task: UploadTaskEntity,
+    binding: PairedUploadSnapshot?,
+    files: List<com.highlightrecorder.upload.protocol.RemoteFile>?,
+    listPossiblyTruncated: Boolean,
+): LandedCheck {
+    val saved = task.savedTarget()
+        ?: return LandedCheck.CannotVerify("这一段没有记录原目标，无法核实")
+    if (binding == null || !binding.usable() || !saved.matches(binding.target)) {
+        return LandedCheck.CannotVerify("原目标不是当前绑定，无法用现有凭据核实")
+    }
+    if (files == null) return LandedCheck.CannotVerify("原目标目录列表读取失败")
+    val candidate = files.firstOrNull { it.name == task.fileName } ?: return if (listPossiblyTruncated) {
+        LandedCheck.CannotVerify("原目标文件太多，列表可能不完整")
+    } else {
+        LandedCheck.NotLanded
+    }
+    if (candidate.sizeBytes != task.sizeBytes) {
+        return LandedCheck.CannotVerify("原目标已有同名但大小不同的文件")
+    }
+    return LandedCheck.Landed(candidate.id)
+}
+
+/** 查一次**原目标**的目录列表并判定;只在原目标等于当前绑定时才会发起请求。 */
+suspend fun checkLanded(rt: UploadRuntime, task: UploadTaskEntity): LandedCheck {
+    val saved = task.savedTarget() ?: return LandedCheck.CannotVerify("这一段没有记录原目标，无法核实")
+    val binding = rt.binding()
+    if (binding == null || !binding.usable() || !saved.matches(binding.target)) {
+        return LandedCheck.CannotVerify("原目标不是当前绑定，无法用现有凭据核实")
+    }
+    val base = BaseUrlValidator.validate(binding.target.base)
+        ?: return LandedCheck.CannotVerify("原目标地址无效")
+    val list = try {
+        rt.client(base, binding.credentials())
+            .listFiles(binding.ingestUri, com.highlightrecorder.upload.protocol.WEAK_CONFIRM_PAGE_SIZE)
+    } catch (c: kotlinx.coroutines.CancellationException) {
+        throw c
+    } catch (t: Throwable) {
+        null
+    }
+    return judgeLanded(task, binding, list?.files, list?.possiblyTruncated ?: false)
+}
+
 /** PATCH-APK-03b：旧 WorkRequest 仅允许驱动 QUEUED/RETRY_WAIT（DONE/UNRESOLVED 等不得被静默重跑）。 */
 fun isUploadRunnableState(state: String): Boolean =
     state == UploadTaskEntity.STATE_QUEUED || state == UploadTaskEntity.STATE_RETRY_WAIT
