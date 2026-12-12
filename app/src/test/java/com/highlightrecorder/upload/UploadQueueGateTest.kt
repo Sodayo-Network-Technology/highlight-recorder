@@ -46,6 +46,16 @@ class UploadQueueGateTest {
     }
 
     @Test
+    fun `disabled auto upload still runs an explicitly queued manual task`() {
+        // D-88 回归:「保存后自动上传」关闭只应停止保存即入队,不得吞掉用户
+        // 在片库显式挑段后创建的手动任务(否则用户主动上传被标成"未启用")。
+        assertTrue(settings(enabled = false).canRunTask(manual = true))
+        assertFalse(settings(enabled = false).canRunTask(manual = false))
+        assertTrue(settings(enabled = true).canRunTask(manual = false))
+        assertTrue(settings(enabled = true).canRunTask(manual = true))
+    }
+
+    @Test
     fun `invalid server url blocks auto-resume`() {
         // 坏输入/空地址在所有 variant 都拒绝(与 Debug 私网旁路无关)
         assertFalse(settings(serverUrl = "").canAutoQueue(paired = true))

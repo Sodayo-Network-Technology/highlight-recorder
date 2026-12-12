@@ -51,6 +51,8 @@ data class UploadTaskEntity(
     val targetBase: String? = null,
     val targetId: String? = null,
     val targetLabel: String? = null,
+    /** true=用户在片库显式创建的手动任务;自动上传关闭时仍可执行。 */
+    val manual: Boolean = false,
     val createdAt: Long,
     val updatedAt: Long,
 ) {
@@ -78,6 +80,10 @@ interface UploadTaskDao {
 
     @Query("SELECT * FROM upload_tasks WHERE clientUploadId = :id")
     suspend fun byId(id: String): UploadTaskEntity?
+
+    /** 同一内容(sha256)已存在的任务;用于片库手动上传的跨天去重。 */
+    @Query("SELECT * FROM upload_tasks WHERE sha256 = :sha256 ORDER BY createdAt DESC LIMIT 1")
+    suspend fun bySha(sha256: String): UploadTaskEntity?
 
     @Query("SELECT * FROM upload_tasks WHERE state IN ('QUEUED','RETRY_WAIT') ORDER BY createdAt ASC")
     suspend fun pending(): List<UploadTaskEntity>
@@ -114,7 +120,7 @@ interface UploadTaskDao {
     }
 }
 
-@Database(entities = [UploadTaskEntity::class], version = 2, exportSchema = false)
+@Database(entities = [UploadTaskEntity::class], version = 3, exportSchema = false)
 abstract class UploadDatabase : RoomDatabase() {
 
     abstract fun dao(): UploadTaskDao
@@ -132,6 +138,16 @@ abstract class UploadDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * D-88：v2→v3 无损迁移。只加 manual 列（旧行默认 0=自动任务），
+         * 历史队列语义不变；手动任务在自动上传关闭时也可执行。
+         */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE upload_tasks ADD COLUMN manual INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var instance: UploadDatabase? = null
 
@@ -141,7 +157,7 @@ abstract class UploadDatabase : RoomDatabase() {
                 UploadDatabase::class.java,
                 "upload_tasks.db",
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
                 .also { instance = it }
         }

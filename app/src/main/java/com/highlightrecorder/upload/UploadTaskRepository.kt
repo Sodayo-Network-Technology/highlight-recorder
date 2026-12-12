@@ -11,6 +11,9 @@ class UploadTaskRepository(private val dao: UploadTaskDao) {
 
     suspend fun byId(id: String): UploadTaskEntity? = dao.byId(id)
 
+    /** 同一内容(sha256)已存在的最近任务;片库手动上传跨天去重用。 */
+    suspend fun bySha(sha256: String): UploadTaskEntity? = dao.bySha(sha256)
+
     suspend fun pending(): List<UploadTaskEntity> = dao.pending()
 
     suspend fun insert(entity: UploadTaskEntity) = dao.insert(entity)

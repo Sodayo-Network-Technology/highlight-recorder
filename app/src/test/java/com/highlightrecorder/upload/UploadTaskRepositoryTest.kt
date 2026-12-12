@@ -115,6 +115,9 @@ class UploadTaskRepositoryTest {
 
         override suspend fun byId(id: String): UploadTaskEntity? = rows[id]
 
+        override suspend fun bySha(sha256: String): UploadTaskEntity? =
+            rows.values.filter { it.sha256 == sha256 }.maxByOrNull { it.createdAt }
+
         override suspend fun pending(): List<UploadTaskEntity> =
             rows.values
                 .filter {

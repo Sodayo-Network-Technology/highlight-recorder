@@ -67,7 +67,7 @@ fun UploadScreen(viewModel: UploadViewModel, onBack: () -> Unit) {
         item {
             Text(
                 when {
-                    !settings.enabled -> "云端上传未启用,可在设置页开启;保存的录像仅留在本机。"
+                    !settings.enabled -> "云端自动上传未启用,可在设置页开启;保存的录像仅留在本机,仍可从片库手动上传。"
                     !settings.serverUrlValid -> "服务器地址未配置或无效(仅允许 https 公网地址)。"
                     settings.token.isBlank() && !pair.paired ->
                         "尚未配置凭据:请在设置页完成设备配对(推荐)或填写开发期令牌。"

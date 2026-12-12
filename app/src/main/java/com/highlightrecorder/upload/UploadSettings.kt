@@ -65,6 +65,13 @@ data class UploadSettings(
      */
     fun canAutoQueue(paired: Boolean): Boolean =
         enabled && serverUrlValid && (paired || token.isNotBlank())
+
+    /**
+     * 单个任务是否允许执行:「保存后自动上传」只控制保存即入队;
+     * 用户在片库显式挑段后创建的手动任务,即使自动上传关闭也应执行。
+     * 目标是否可信仍由 UploadWorker 的 TargetGuard 独立判定。
+     */
+    fun canRunTask(manual: Boolean): Boolean = enabled || manual
 }
 
 /** [UploadSettingsRepository.update] 的结果;仅 [Success] 表示变换已落盘。 */

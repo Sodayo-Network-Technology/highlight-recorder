@@ -41,7 +41,8 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             val task = deps.repo.byId(id) ?: return@withLock Result.failure()
             if (task.state == UploadTaskEntity.STATE_DONE) return@withLock Result.success()
             val settings = deps.settingsRepo.snapshot()
-            if (!settings.enabled) {
+            // 自动上传关闭只阻止自动任务；片库显式创建的手动任务照常执行(D-88)。
+            if (!settings.canRunTask(task.manual)) {
                 deps.repo.markRetryWait(id, runAttemptCount + 1, null, "上传未启用,请到设置页开启")
                 return@withLock Result.failure()
             }

@@ -86,8 +86,9 @@ suspend fun enqueueManualUpload(
     val uploadId = UploadIds.stableUploadId(binding!!.deviceId, sha256, now)
 
     // 锁内检查 + 插入：重复点击/并发点击同一内容只建一个任务。
+    // 先按内容 sha256 查(跨天 upload_id 会随日期变化),再按幂等键兜底。
     val decision = deps.uploadMutex.withLock {
-        val existing = deps.repo.byId(uploadId)
+        val existing = deps.repo.bySha(sha256) ?: deps.repo.byId(uploadId)
         val d = decideManualUpload(paired, targetValid, existing?.state)
         if (d != ManualUploadDecision.ENQUEUE) return@withLock d
         val entity = UploadTaskEntity(
@@ -104,6 +105,7 @@ suspend fun enqueueManualUpload(
             targetBase = target!!.base,
             targetId = target.id,
             targetLabel = target.label,
+            manual = true,
             state = UploadTaskEntity.STATE_QUEUED,
             createdAt = now,
             updatedAt = now,

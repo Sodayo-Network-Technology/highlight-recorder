@@ -140,9 +140,12 @@ object UploadCoordinator {
         val deps = Deps.get(app)
         val settings = deps.settingsRepo.snapshot()
         val paired = deps.tokenStore.isPaired()
-        if (!settings.canAutoQueue(paired)) return
-        deps.repo.pending().forEach {
-            UploadScheduler.enqueue(app, it.clientUploadId, wifiOnly ?: settings.wifiOnly)
+        val auto = settings.canAutoQueue(paired)
+        deps.repo.pending().forEach { task ->
+            // 自动上传关闭时,用户显式创建的手动任务仍须在重启后恢复(D-88)。
+            if (auto || task.manual) {
+                UploadScheduler.enqueue(app, task.clientUploadId, wifiOnly ?: settings.wifiOnly)
+            }
         }
     }
 
