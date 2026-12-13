@@ -5,12 +5,15 @@ import com.highlightrecorder.upload.RetryDisposition
 import com.highlightrecorder.upload.StaticTokenCredentialProvider
 import com.highlightrecorder.upload.UploadException
 import kotlinx.coroutines.test.runTest
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -151,6 +154,49 @@ class CloudreveV4UploaderTest {
         val partial = up.listFiles("/手机取证", pageSize = 2)
         assertEquals(1, partial.files.size)
         assert(!partial.possiblyTruncated)
+    }
+
+    /**
+     * D-102（DEFECT-D102-1）：目录列表可能从主线程发起（受限鉴权探测、改投前的落件核实）。服务端以
+     * 「用完即关」的连接应答时，读响应体和关闭连接必须留在 OkHttp 自己的线程上，不能由调用方线程做。
+     */
+    @Test
+    fun `列表请求的响应体与连接关闭都不在调用方线程上完成`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .addHeader("Content-Type", "application/json")
+                .addHeader("Connection", "close")
+                .setBody("""{"code":0,"data":{"files":[{"id":"h-1","name":"a.mp4","size":1}]}}"""),
+        )
+        server.start()
+        val caller = Thread.currentThread()
+        val doneOn = ArrayList<Pair<String, Thread>>()
+        val up = CloudreveV4Uploader(
+            baseUrl = server.url("/"),
+            credentials = StaticTokenCredentialProvider("user-token"),
+            client = OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .eventListener(object : EventListener() {
+                    override fun responseBodyEnd(call: Call, byteCount: Long) {
+                        doneOn += "responseBodyEnd" to Thread.currentThread()
+                    }
+
+                    override fun callEnd(call: Call) {
+                        doneOn += "callEnd" to Thread.currentThread()
+                    }
+                })
+                .build(),
+        )
+
+        val listed = up.listFiles("/手机取证", pageSize = 1000)
+
+        assertEquals(1, listed.files.size)
+        val names = doneOn.map { it.first }.toSet()
+        assertEquals(setOf("responseBodyEnd", "callEnd"), names)
+        doneOn.forEach { (what, thread) ->
+            assertTrue("$what ran on the caller thread", thread !== caller)
+        }
     }
 
     @Test
