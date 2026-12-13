@@ -219,10 +219,27 @@ class FakeUploadRuntime(
 
     /** contentUri -> 原片字节 */
     val files = LinkedHashMap<String, ByteArray>()
+
+    /** 每次 deleteOriginal 调用记一条(不论是否真的删到),用来断言「调用了几次删除」。 */
     val deleted = ArrayList<String>()
     val logs = ArrayList<String>()
     var shaCalls = 0
     var shaDelayMs = 0L
+
+    /** 设置读取次数(含执行开始那一次)。 */
+    var settingsCalls = 0
+
+    /**
+     * 测试接缝:第 n 次读取设置时的行为;返回 null 表示照常返回 [settingsState]。
+     * 可在上传结束后的那次读取上改掉 [settingsState](模拟用户上传中关掉开关)、抛异常(读取失败/取消)。
+     */
+    var onSettingsCall: (suspend (call: Int) -> UploadSettings?)? = null
+
+    /**
+     * 测试接缝:删除原片的行为;默认真的把它从 [files] 移走并返回 1。
+     * 返回 0 或抛异常用来模拟「没删到」。
+     */
+    var onDeleteOriginal: (String) -> Int = { uri -> if (files.remove(uri) != null) 1 else 0 }
 
     override val enqueueLock = Mutex()
 
@@ -244,7 +261,10 @@ class FakeUploadRuntime(
         return uri
     }
 
-    override suspend fun settings(): UploadSettings = settingsState
+    override suspend fun settings(): UploadSettings {
+        settingsCalls++
+        return onSettingsCall?.invoke(settingsCalls) ?: settingsState
+    }
 
     override fun binding(): PairedUploadSnapshot? = bindingState
 
@@ -268,8 +288,9 @@ class FakeUploadRuntime(
         return sha256OfSource(BytesSource(bytes), bytes.size.toLong())
     }
 
-    override fun deleteOriginal(contentUri: String) {
+    override fun deleteOriginal(contentUri: String): Int {
         deleted += contentUri
+        return onDeleteOriginal(contentUri)
     }
 
     override fun log(message: String, error: Throwable?) {

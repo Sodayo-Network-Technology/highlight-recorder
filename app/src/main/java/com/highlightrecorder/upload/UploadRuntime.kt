@@ -99,7 +99,11 @@ interface UploadRuntime {
 
     fun openSource(contentUri: String, sizeBytes: Long): ChunkSource
 
-    fun deleteOriginal(contentUri: String)
+    /**
+     * 删除一条已上传成功的本机原件,返回实际删除的行数(0 = 没有删到任何文件,例如已不在本机)。
+     * 删除失败直接抛出;调用方据此如实记录,不按开关推断结果。
+     */
+    fun deleteOriginal(contentUri: String): Int
 
     fun log(message: String, error: Throwable? = null)
 }
@@ -148,9 +152,9 @@ class AndroidUploadRuntime(context: Context, private val deps: Dep) : UploadRunt
         }.getOrNull()
     }
 
-    override fun deleteOriginal(contentUri: String) {
+    /** MediaStore 删除:返回受影响的行数,权限或 I/O 问题按异常抛出。 */
+    override fun deleteOriginal(contentUri: String): Int =
         app.contentResolver.delete(Uri.parse(contentUri), null, null)
-    }
 
     override fun log(message: String, error: Throwable?) {
         FileLogger.log(TAG, message, error)

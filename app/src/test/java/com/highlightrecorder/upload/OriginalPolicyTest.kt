@@ -2,6 +2,12 @@ package com.highlightrecorder.upload
 
 import com.highlightrecorder.upload.db.UploadTaskEntity
 import com.highlightrecorder.upload.testing.FakeUploadRuntime
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,12 +16,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * D-96：原件去向的任务级承诺（只用内存替身与合成字节，不碰任何真实文件）。
+ * 原件去向的任务级承诺（D-96；D-97 补「上传进行中关掉」），只用内存替身与合成字节，不碰任何真实文件。
  *
  * 删除本机原件必须同时满足：
  *  1. 这条任务入队时用户明确确认过删除（deleteOriginalOnSuccess == true）；
- *  2. 执行成功那一刻全局「上传成功后删除本地原件」仍然开着。
- * 确认时保留的任务、历史任务（列为 null）、失败、弱确认结案，一律不删。
+ *  2. 执行开始时全局「上传成功后删除本地原件」是开的；
+ *  3. 上传与文件 ID 查询都结束后，重新读到的全局开关仍然是开的（D-97）。
+ * 确认时保留的任务、历史任务（列为 null）、失败、弱确认结案、读取或删除失败、取消，一律不删。
  */
 class OriginalPolicyTest {
 
@@ -274,6 +281,215 @@ class OriginalPolicyTest {
         val renamed = dao.rows.values.single()
         assertTrue(renamed.clientUploadId.startsWith("task-d96-"))
         assertEquals("decision carried over, never upgraded to delete", false, renamed.deleteOriginalOnSuccess)
+        assertEquals(0, rt.deleted.size)
+    }
+
+    // ---- D-97：上传进行中把全局删除关掉（字节传完到返回成功之间，或等云盘文件 ID 时）
+    //
+    // D-96 只覆盖了「任务开始执行前关掉」。设置页可以在上传期间独立写入关闭，
+    // 上传结束后的删除决策必须以当时最新持久化的设置为准。
+
+    /** 用户在设置页把「上传成功后删除本地原件」关掉并已写入。 */
+    private fun turnDeleteOff() {
+        val s = rt.settingsState
+        check(s.deleteAfterUpload) { "precondition: delete switch is on" }
+        rt.settingsState = s.copy(deleteAfterUpload = false)
+    }
+
+    private fun deleteOn() {
+        rt.settingsState = UploadSettings(enabled = true, serverUrl = FakeUploadRuntime.SITE, deleteAfterUpload = true)
+    }
+
+    private suspend fun assertUploadedOnceAndOriginalKept(taskId: String) {
+        assertEquals(UploadTaskEntity.STATE_DONE, dao.byId(taskId)!!.state)
+        assertEquals("uploaded exactly once", 1, rt.client.uploads.size)
+        assertEquals("deleteOriginal must not be called", 0, rt.deleted.size)
+        assertTrue("original bytes unchanged", bytes.contentEquals(rt.files[uri]))
+        assertFalse("switch is off at the end", rt.settingsState.deleteAfterUpload)
+    }
+
+    @Test
+    fun `switching delete off while the upload is in flight keeps the original`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        rt.client.onUpload = { call ->
+            turnDeleteOff()
+            "file-" + call.fileName
+        }
+
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+
+        assertUploadedOnceAndOriginalKept("task-d96")
+    }
+
+    @Test
+    fun `switching delete off while waiting for the file id keeps the original`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        rt.client.onResolve = { _, name ->
+            turnDeleteOff()
+            "file-$name"
+        }
+
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+
+        assertUploadedOnceAndOriginalKept("task-d96")
+    }
+
+    @Test
+    fun `automatic upload keeps the original when delete is switched off in flight`() = runBlocking {
+        setUpClip()
+        deleteOn()
+        QueueCoordinator(rt).onClipSaved(SavedClip(contentUri = uri, sizeBytes = bytes.size.toLong(), durationMs = 15_000L))
+        val task = dao.pending().single()
+        assertEquals(true, task.deleteOriginalOnSuccess)
+        rt.client.onUpload = { call ->
+            turnDeleteOff()
+            "file-" + call.fileName
+        }
+
+        assertEquals(RunOutcome.SUCCESS, runner.run(task.clientUploadId, 0))
+
+        assertUploadedOnceAndOriginalKept(task.clientUploadId)
+    }
+
+    @Test
+    fun `automatic upload keeps the original when delete is switched off while waiting for the file id`() = runBlocking {
+        setUpClip()
+        deleteOn()
+        QueueCoordinator(rt).onClipSaved(SavedClip(contentUri = uri, sizeBytes = bytes.size.toLong(), durationMs = 15_000L))
+        val task = dao.pending().single()
+        rt.client.onResolve = { _, name ->
+            turnDeleteOff()
+            "file-$name"
+        }
+
+        assertEquals(RunOutcome.SUCCESS, runner.run(task.clientUploadId, 0))
+
+        assertUploadedOnceAndOriginalKept(task.clientUploadId)
+    }
+
+    // ---- 对照：全程开着 → 仍然只删一次，并如实记录
+    @Test
+    fun `switch left on throughout still removes the original once and says so`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+
+        assertEquals(UploadTaskEntity.STATE_DONE, dao.byId("task-d96")!!.state)
+        assertEquals(1, rt.client.uploads.size)
+        assertEquals(listOf(uri), rt.deleted)
+        assertNull("original is gone", rt.files[uri])
+        assertTrue(rt.logs.any { it.startsWith("原件已删除") })
+        assertFalse(rt.logs.any { it.contains("原件保留") || it.contains("原件未删除") })
+    }
+
+    // ---- 执行开始时已经关闭：即使上传期间又打开，也不回头看（保留 D-96 的开始前保护）
+    @Test
+    fun `a task that started with the switch off stays protected even if it is turned back on in flight`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        rt.settingsState = UploadSettings(enabled = true, serverUrl = FakeUploadRuntime.SITE, deleteAfterUpload = false)
+        rt.client.onUpload = { call ->
+            rt.settingsState = rt.settingsState.copy(deleteAfterUpload = true)
+            "file-" + call.fileName
+        }
+
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+
+        assertEquals(UploadTaskEntity.STATE_DONE, dao.byId("task-d96")!!.state)
+        assertEquals(1, rt.client.uploads.size)
+        assertEquals(0, rt.deleted.size)
+        assertTrue(bytes.contentEquals(rt.files[uri]))
+    }
+
+    // ---- 上传成功后清理出问题：任务保持 DONE、只传一次、原件保留、日志不虚报「已删除」
+    //
+    // 第 1 次读设置发生在执行开始，第 2 次在上传与文件 ID 查询结束之后。
+    private suspend fun assertCleanupFailureIsHarmless(taskId: String, expectedLog: String) {
+        assertEquals(UploadTaskEntity.STATE_DONE, dao.byId(taskId)!!.state)
+        assertEquals(1, rt.client.uploads.size)
+        assertTrue("original bytes unchanged", bytes.contentEquals(rt.files[uri]))
+        assertTrue("reason is logged: $expectedLog", rt.logs.any { it.contains(expectedLog) })
+        assertFalse("never claims the original was deleted", rt.logs.any { it.startsWith("原件已删除") })
+        // 旧 WorkRequest 再驱动同一条任务：直接成功，不会重传
+        assertEquals(RunOutcome.SUCCESS, runner.run(taskId, 0))
+        assertEquals("still exactly one upload", 1, rt.client.uploads.size)
+        assertEquals(UploadTaskEntity.STATE_DONE, dao.byId(taskId)!!.state)
+    }
+
+    @Test
+    fun `settings re-read failure after the upload keeps the original and the done task`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        rt.onSettingsCall = { call -> if (call >= 2) throw IOException("settings unreadable (test)") else null }
+
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+
+        assertCleanupFailureIsHarmless("task-d96", "上传后读取设置失败")
+        assertEquals(0, rt.deleted.size)
+    }
+
+    @Test
+    fun `delete failure after the upload keeps the original and the done task`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        rt.onDeleteOriginal = { throw IOException("delete failed (test)") }
+
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+
+        assertCleanupFailureIsHarmless("task-d96", "删除失败")
+    }
+
+    @Test
+    fun `a delete that affects zero rows is reported as not deleted`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        rt.onDeleteOriginal = { 0 }
+
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+
+        assertEquals("the delete was attempted", 1, rt.deleted.size)
+        assertCleanupFailureIsHarmless("task-d96", "影响行数为 0")
+    }
+
+    @Test
+    fun `cancellation during the post-upload settings read keeps the original and never requeues the done task`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        rt.onSettingsCall = { call -> if (call >= 2) throw CancellationException("worker stopped (test)") else null }
+
+        val thrown = runCatching { runner.run("task-d96", 0) }.exceptionOrNull()
+        assertTrue(thrown is CancellationException)
+
+        assertCleanupFailureIsHarmless("task-d96", "清理前任务被取消")
+        assertEquals(0, rt.deleted.size)
+    }
+
+    @Test
+    fun `cancellation after the settings read still keeps the original`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        rt.onSettingsCall = { call ->
+            if (call >= 2) currentCoroutineContext()[Job]?.cancel(CancellationException("worker stopped (test)"))
+            null
+        }
+
+        // 替身里没有真正的挂起点：让任务先同步跑起来，取消只由上面第 2 次读设置时的接缝触发
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { runner.run("task-d96", 0) }
+        job.join()
+
+        assertTrue(job.isCancelled)
+        assertCleanupFailureIsHarmless("task-d96", "清理前任务被取消")
         assertEquals(0, rt.deleted.size)
     }
 }

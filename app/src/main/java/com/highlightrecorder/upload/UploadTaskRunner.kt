@@ -6,9 +6,11 @@ import com.highlightrecorder.upload.protocol.WEAK_CONFIRM_PAGE_SIZE
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import okhttp3.HttpUrl
 
 /** 单次执行的结果,与 WorkManager 的 Result 一一对应(见 UploadWorker)。 */
@@ -96,8 +98,13 @@ class UploadTaskRunner(private val rt: UploadRuntime) {
             } catch (c: CancellationException) {
                 // 取消透传(不标重试、不清凭据);但任务已被 markUploading 置为 UPLOADING,
                 // 若原样透传会卡到进程重启。先恢复 QUEUED(不改 retryCount、不动凭据),再重抛。
+                // D-97：已经 DONE 的任务不能被改回排队——那会把已成功的上传再传一次。
+                // 读不到当前状态时同样不动它(启动时的 resetStuck 会处理遗留的 UPLOADING)。
                 withContext(NonCancellable) {
-                    runCatching { rt.repo.markQueued(taskId) }
+                    val latest = runCatching { rt.repo.byId(taskId) }.getOrNull()
+                    if (latest != null && latest.state != UploadTaskEntity.STATE_DONE) {
+                        runCatching { rt.repo.markQueued(taskId) }
+                    }
                 }
                 throw c
             } catch (e: UploadException) {
@@ -239,12 +246,56 @@ class UploadTaskRunner(private val rt: UploadRuntime) {
         // hash_id 解析:上传本身不返回 file_id,按文件名从取证目录列表获取(契约 §4.3)
         val serverFileId = runCatching { uploader.resolveFileId(folder, current.fileName) }.getOrNull()
         rt.repo.markDone(taskId, serverFileId ?: fileId)
-        // D-96：删除原件必须同时满足「这条任务入队时用户明确确认过删除」与
-        // 「全局开关此刻仍开着」。只在直接成功路径执行；弱确认路径永不删除（契约 §7/E3）。
-        // 历史任务（列为 null）与确认时保留的任务一律保留原件。
-        if (current.willDeleteOriginal(settings.deleteAfterUpload)) {
-            runCatching { rt.deleteOriginal(current.contentUri) }
-                .onFailure { rt.log("原件删除失败，已保留: ${it.message}") }
+        // 任务到这里已经成功。之后的原件清理只是尽力而为,失败也不改变这个结果(见下方说明)
+        cleanupOriginalAfterDone(current, deleteOnAtStart = settings.deleteAfterUpload)
+    }
+
+    /**
+     * 上传成功后的原件清理(D-96 任务级授权 + D-97 执行中关闭)。
+     *
+     * 删除必须同时满足:
+     *  1. 这条任务入队时用户明确确认过删除;
+     *  2. 执行开始时全局开关是开的(开始前已关闭的任务不再回头看);
+     *  3. 上传与文件 ID 查询都结束后,重新读到的持久化开关仍然是开的。
+     * 第 3 条只在网络等待结束之后读一次,读与删之间不跨网络等待,也不占用设置写入锁:
+     * 用户在上传期间成功保存的「关闭」一定先于这次读取落盘,所以一定被尊重。
+     * 读取失败、任务被取消、删除抛错或影响行数为 0,一律按原件保留处理并如实记录;
+     * 任务此时已经是 DONE,这里的任何失败都不改变它,也不会触发重传。
+     * 只在直接成功路径执行;弱确认路径永不删除(契约 §7/E3)。
+     */
+    private suspend fun cleanupOriginalAfterDone(task: UploadTaskEntity, deleteOnAtStart: Boolean) {
+        if (task.deleteOriginalOnSuccess != true || !deleteOnAtStart) return
+        val taskId = task.clientUploadId
+        val latest = try {
+            rt.settings()
+        } catch (c: CancellationException) {
+            rt.log("原件保留：清理前任务被取消（任务 $taskId）")
+            throw c
+        } catch (t: Throwable) {
+            rt.log("原件保留：上传后读取设置失败（任务 $taskId）", t)
+            return
+        }
+        if (!latest.deleteAfterUpload) {
+            rt.log("原件保留：上传结束时「上传成功后删除本地原件」未开启（上传期间被关闭，或设置读取失败按关闭处理）（任务 $taskId）")
+            return
+        }
+        // 读到「仍开着」之后才被取消:同样不动原件
+        try {
+            coroutineContext.ensureActive()
+        } catch (c: CancellationException) {
+            rt.log("原件保留：清理前任务被取消（任务 $taskId）")
+            throw c
+        }
+        val rows = try {
+            rt.deleteOriginal(task.contentUri)
+        } catch (t: Throwable) {
+            rt.log("原件保留：删除失败（任务 $taskId）", t)
+            return
+        }
+        if (rows > 0) {
+            rt.log("原件已删除（任务 $taskId）")
+        } else {
+            rt.log("原件未删除：本次删除影响行数为 0，没有删到本机文件（任务 $taskId）")
         }
     }
 }

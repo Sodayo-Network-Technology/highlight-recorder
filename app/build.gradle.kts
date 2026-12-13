@@ -14,9 +14,9 @@ android {
         applicationId = "com.highlightrecorder"
         minSdk = 26
         targetSdk = 35
-        // D-96：如实告知声音/上传/可保存长度与原件去向（升级路径 code 递增）
-        versionCode = 15
-        versionName = "1.3.1-d96"
+        // D-97：上传进行中关掉删除时原件保留（修订版；升级路径 code 递增）
+        versionCode = 16
+        versionName = "1.3.2-d97"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
