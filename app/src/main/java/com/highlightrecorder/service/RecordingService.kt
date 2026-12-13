@@ -15,6 +15,8 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import com.highlightrecorder.buffer.ClipWriter
+import com.highlightrecorder.buffer.EncodedPacket
+import com.highlightrecorder.buffer.VideoSegment
 import com.highlightrecorder.capture.CapturePipeline
 import com.highlightrecorder.capture.FaultInjection
 import com.highlightrecorder.capture.WatchdogPolicy
@@ -93,10 +95,146 @@ class RecordingService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    /** 一次保存的输入：点保存那一刻从缓冲取出的内容（只拷引用，编码与录制不中断）。 */
+    private class SaveJob(
+        val video: List<VideoSegment>,
+        val audio: List<EncodedPacket>,
+        val videoFormat: MediaFormat,
+        val audioFormat: MediaFormat?,
+        val warning: String?,
+    )
+
+    /** 缓冲里没有可保存的画面：与写盘失败区分，不算保存出错。 */
+    private class EmptyBufferException : Exception("缓冲为空,无法保存(录制可能已中断)")
+
+    /** 一次保存写完的结果：成片 + 点保存那一刻算出的画面截止提示。 */
+    private class Written(val result: ClipWriter.Result, val warning: String?)
+
+    /** 采集 / 保存 / 停止的编排；真实动作在下面的 Host 里。 */
+    private val session = RecordingSession(scope, Dispatchers.IO, object : RecordingSession.Host<SaveJob, Written> {
+        override fun takeSnapshot(): SaveJob? {
+            val p = pipeline ?: run {
+                Log.w(TAG, "save ignored: capture already stopped")
+                return null
+            }
+            val settings = SettingsHolder.current
+            val videoFormat = p.videoFormat ?: run {
+                Log.w(TAG, "save ignored: no video format yet")
+                return null
+            }
+            // 保存瞬间判定成片画面是否已截止:重启后零输出且空档≥2s 才提示,
+            // 静止画面(重启后有补推帧)与短故障恢复后均不提示。
+            val idleMs = p.videoIdleMs()
+            val restartNoOutput = p.restartProducedNoOutput
+            val saveWarning = WatchdogPolicy.staleVideoNotice(idleMs, restartNoOutput)
+            FileLogger.log(
+                TAG,
+                "save stale check: idleMs=$idleMs restartNoOutput=$restartNoOutput " +
+                    "warning=${saveWarning ?: "none"}",
+            )
+            val (video, audio) = p.snapshot(settings.rewindSeconds * 1_000_000L)
+            return SaveJob(video, audio, videoFormat, p.audioFormat, saveWarning)
+        }
+
+        override suspend fun write(job: SaveJob): Written {
+            if (job.video.isEmpty()) {
+                // 缓冲为空也要给用户明确反馈(此前静默返回,用户以为按钮坏了)
+                Log.w(TAG, "buffer empty, nothing to save")
+                FileLogger.log(TAG, "save ignored: video buffer empty")
+                throw EmptyBufferException()
+            }
+            // TEST-ONLY(debug 变体)：写盘前的可控延迟，用于在真实设备上稳定复现
+            // 「保存进行中长按停止」；rc/release 变体没有该能力（恒为 0）。
+            FaultInjection.refresh()
+            val testDelayMs = FaultInjection.saveWriteDelayMs()
+            if (testDelayMs > 0) {
+                FileLogger.log(TAG, "TEST-ONLY save delay ${testDelayMs}ms before muxing")
+                delay(testDelayMs)
+            }
+            return Written(
+                ClipWriter.write(
+                    this@RecordingService, job.video, job.audio, job.videoFormat,
+                    if (job.audio.isEmpty()) null else job.audioFormat,
+                ),
+                job.warning,
+            )
+        }
+
+        override fun stopCapture() {
+            FileLogger.log(TAG, "recording stopped")
+            cleanup()
+        }
+
+        override fun onStateChanged(phase: RecordingSession.Phase) {
+            state.value = when (phase) {
+                RecordingSession.Phase.IDLE -> State.Idle
+                RecordingSession.Phase.RECORDING -> State.Recording
+                RecordingSession.Phase.SAVING -> State.Saving
+                RecordingSession.Phase.STOPPED_SAVING -> State.StoppedSaving
+            }
+        }
+
+        override fun onStoppedWhileSaving() {
+            // 采集已停、写盘未完：通知栏如实说明，不再显示「录制中」
+            FileLogger.log(TAG, "capture stopped while saving; write continues")
+            updateNotification("已停止回录,正在保存刚才的片段")
+        }
+
+        override suspend fun onSaved(written: Written) {
+            val result = written.result
+            val saveWarning = written.warning
+            val saved = SavedEvent(result.uri.toString(), result.durationMs, saveWarning)
+            lastSaved.value = saved
+            savedEvents.tryEmit(saved)
+            // 云端上传:文件已落盘 → 任务入库 → 入队(顺序不可倒,失败不影响保存)
+            com.highlightrecorder.upload.UploadCoordinator.onClipSaved(
+                this@RecordingService, result.uri, result.sizeBytes, result.durationMs,
+            )
+            updateNotification(savedText(result.durationMs, saveWarning))
+        }
+
+        override suspend fun onSaveFailed(t: Throwable) {
+            if (t is EmptyBufferException) {
+                updateNotification(t.message ?: "缓冲为空,无法保存")
+                android.widget.Toast.makeText(
+                    this@RecordingService,
+                    "缓冲为空,无法保存,请留意通知栏录制状态",
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+                return
+            }
+            Log.e(TAG, "save failed", t)
+            // R42：存储不足等失败给可操作中文提示；不只写通知栏，同时 Toast，
+            // 避免用户在全屏游戏里错过保存失败。
+            val msg = if (t is ClipWriter.ClipWriteException) {
+                t.message ?: "保存失败,请重试"
+            } else {
+                "保存失败: ${t.message ?: t.javaClass.simpleName}"
+            }
+            updateNotification(msg)
+            android.widget.Toast.makeText(
+                this@RecordingService, msg, android.widget.Toast.LENGTH_LONG,
+            ).show()
+        }
+
+        override fun onSessionEnded() {
+            bufferedSeconds.value = 0
+            startedAtMs.value = 0L
+            savableSeconds.value = 0
+            captureAudio.value = null
+            overlayUsable.value = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    })
+
     sealed class State {
         data object Idle : State()
         data object Recording : State()
         data object Saving : State()
+
+        /** 采集已停（用户停止/投屏被系统收回），正在保存的片段还在写盘。 */
+        data object StoppedSaving : State()
         data class Error(val message: String) : State()
     }
 
@@ -132,7 +270,7 @@ class RecordingService : Service() {
         when {
             level >= TRIM_MEMORY_RUNNING_CRITICAL -> {
                 updateNotification("内存不足,已暂停录制")
-                stopRecording()
+                session.requestStop()
             }
             level >= TRIM_MEMORY_RUNNING_LOW -> degrade("内存不足,已降低录制码率")
         }
@@ -178,8 +316,13 @@ class RecordingService : Service() {
                     startRecording(resultCode, data)
                 }
             }
-            ACTION_STOP -> stopRecording()
-            ACTION_SAVE -> saveClip()
+            ACTION_STOP -> if (!session.requestStop()) {
+                // 重复停止/会话已结束：只记实际阶段，不谎报「未录制」
+                FileLogger.log(TAG, "stop ignored: phase=${session.phase}")
+            }
+            ACTION_SAVE -> if (!session.requestSave()) {
+                FileLogger.log(TAG, "save ignored: phase=${session.phase}")
+            }
             ACTION_REFRESH_OVERLAY -> refreshOverlay()
             else -> {
                 Log.w(TAG, "unknown/null action: ${intent?.action}")
@@ -198,6 +341,18 @@ class RecordingService : Service() {
     private fun startRecording(resultCode: Int, data: Intent) {
         if (pipeline != null) {
             Log.w(TAG, "already recording")
+            return
+        }
+        if (session.phase != RecordingSession.Phase.IDLE) {
+            // 上一段已经停止采集、但还在写盘：不能再开一路采集，
+            // 否则旧保存写完时会按旧会话收尾，把新录制一起停掉。
+            FileLogger.log(TAG, "start refused: phase=${session.phase}")
+            startForegroundWithType(false)
+            android.widget.Toast.makeText(
+                this, "上一段仍在保存,请稍后再开始", android.widget.Toast.LENGTH_SHORT,
+            ).show()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
             return
         }
         val rawSettings = SettingsHolder.current
@@ -233,7 +388,7 @@ class RecordingService : Service() {
             proj.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     Log.w(TAG, "projection stopped by system")
-                    stopRecording()
+                    session.requestStop()
                 }
             }, null)
             projection = proj
@@ -269,7 +424,7 @@ class RecordingService : Service() {
             }
             p.start()
             pipeline = p
-            state.value = State.Recording
+            session.captureStarted()
             startedAtMs.value = System.currentTimeMillis()
             startTicker()
             showOverlay()
@@ -310,19 +465,6 @@ class RecordingService : Service() {
         return chain
     }
 
-    private fun stopRecording() {
-        FileLogger.log(TAG, "recording stopped")
-        cleanup()
-        state.value = State.Idle
-        bufferedSeconds.value = 0
-        startedAtMs.value = 0L
-        savableSeconds.value = 0
-        captureAudio.value = null
-        overlayUsable.value = false
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
-
     /** 悬浮球现在能否画出：按系统在本次投屏会话里的实际判定，不按设置页里的缓存权限。 */
     private fun publishOverlayUsable() {
         overlayUsable.value = overlay?.canDraw() == true
@@ -340,83 +482,6 @@ class RecordingService : Service() {
             unavailableReason = p.audioUnavailableReason,
             packetsEmitted = p.audioPacketsEmitted.get(),
         )
-    }
-
-    /** 保存最近 N 秒。快照只拷引用,编码与录制全程不中断。 */
-    private fun saveClip() {
-        val p = pipeline ?: run {
-            Log.w(TAG, "save ignored: not recording")
-            return
-        }
-        val settings = SettingsHolder.current
-        val videoFormat = p.videoFormat ?: run {
-            Log.w(TAG, "save ignored: no video format yet")
-            return
-        }
-        if (state.value == State.Saving) return
-        state.value = State.Saving
-
-        // 保存瞬间判定成片画面是否已截止:重启后零输出且空档≥2s 才提示,
-        // 静止画面(重启后有补推帧)与短故障恢复后均不提示。
-        val idleMs = p.videoIdleMs()
-        val restartNoOutput = p.restartProducedNoOutput
-        val saveWarning = WatchdogPolicy.staleVideoNotice(idleMs, restartNoOutput)
-        FileLogger.log(
-            TAG,
-            "save stale check: idleMs=$idleMs restartNoOutput=$restartNoOutput " +
-                "warning=${saveWarning ?: "none"}",
-        )
-
-        val (video, audio) = p.snapshot(settings.rewindSeconds * 1_000_000L)
-        val audioFormat = p.audioFormat
-
-        scope.launch(Dispatchers.IO) {
-            try {
-                if (video.isEmpty()) {
-                    // 缓冲为空也要给用户明确反馈(此前静默返回,用户以为按钮坏了)
-                    Log.w(TAG, "buffer empty, nothing to save")
-                    FileLogger.log(TAG, "save ignored: video buffer empty")
-                    updateNotification("缓冲为空,无法保存(录制可能已中断)")
-                    scope.launch(Dispatchers.Main) {
-                        android.widget.Toast.makeText(
-                            this@RecordingService,
-                            "缓冲为空,无法保存,请留意通知栏录制状态",
-                            android.widget.Toast.LENGTH_LONG,
-                        ).show()
-                    }
-                    return@launch
-                }
-                val result = ClipWriter.write(
-                    this@RecordingService, video, audio, videoFormat,
-                    if (audio.isEmpty()) null else audioFormat,
-                )
-                val saved = SavedEvent(result.uri.toString(), result.durationMs, saveWarning)
-                lastSaved.value = saved
-                savedEvents.tryEmit(saved)
-                // 云端上传:文件已落盘 → 任务入库 → 入队(顺序不可倒,失败不影响保存)
-                com.highlightrecorder.upload.UploadCoordinator.onClipSaved(
-                    this@RecordingService, result.uri, result.sizeBytes, result.durationMs,
-                )
-                updateNotification(savedText(result.durationMs, saveWarning))
-            } catch (t: Throwable) {
-                Log.e(TAG, "save failed", t)
-                // R42：存储不足等失败给可操作中文提示；不只写通知栏，同时 Toast，
-                // 避免用户在全屏游戏里错过保存失败。
-                val msg = if (t is ClipWriter.ClipWriteException) {
-                    t.message ?: "保存失败,请重试"
-                } else {
-                    "保存失败: ${t.message ?: t.javaClass.simpleName}"
-                }
-                updateNotification(msg)
-                scope.launch(Dispatchers.Main) {
-                    android.widget.Toast.makeText(
-                        this@RecordingService, msg, android.widget.Toast.LENGTH_LONG,
-                    ).show()
-                }
-            } finally {
-                if (pipeline != null) state.value = State.Recording
-            }
-        }
     }
 
     /** 保存成功文案:画面停滞时追加说明;正常保存保持原文案不变。 */

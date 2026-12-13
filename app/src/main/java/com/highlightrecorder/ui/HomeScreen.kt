@@ -78,6 +78,7 @@ fun HomeScreen(
     val tasks by uploadViewModel.tasks.collectAsState()
     val rewind = settings.rewindSeconds
     val saving = state == RecordingService.State.Saving
+    val stoppedSaving = state == RecordingService.State.StoppedSaving
     val recording = state == RecordingService.State.Recording || saving
 
     val context = LocalContext.current
@@ -180,6 +181,7 @@ fun HomeScreen(
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             val (top, big, bigSize, bottom) = when {
                                 saving -> Quad("正在保存", "…", 40.sp, "请稍候")
+                                stoppedSaving -> Quad("已停止回录", "…", 40.sp, "正在保存")
                                 recording && savable > 0 ->
                                     Quad("正在回录", formatDurationMs(savable * 1000L), 40.sp, "现在可保存")
                                 recording -> Quad("正在回录", formatDurationMs(0L), 40.sp, "等待画面")
@@ -211,6 +213,7 @@ fun HomeScreen(
                             state is RecordingService.State.Error ->
                                 "出错：${(state as RecordingService.State.Error).message}"
                             saving -> "正在把最近画面写成片段…"
+                            stoppedSaving -> "已停止回录，正在保存刚才的片段…"
                             recording && savable <= 0 -> "已运行 ${formatDurationMs(uptimeSec * 1000L)} · 还没有可保存的画面"
                             recording ->
                                 "已运行 ${formatDurationMs(uptimeSec * 1000L)} · 现在保存约 $savable 秒（上限 $rewind 秒）"
@@ -224,13 +227,22 @@ fun HomeScreen(
                     Spacer(Modifier.height(14.dp))
                     Button(
                         onClick = { if (recording) viewModel.requestStop() else onRequestStartRecording() },
-                        enabled = !saving,
+                        // 保存中仍可停止（先停采集、写盘继续）；采集已停的保存收尾阶段不再重复点
+                        enabled = !stoppedSaving,
                         colors = if (recording) ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error,
                             contentColor = MaterialTheme.colorScheme.onError,
                         ) else ButtonDefaults.buttonColors(),
                         modifier = Modifier.fillMaxWidth().height(50.dp),
-                    ) { Text(if (recording) "停止回录" else "开始回录") }
+                    ) {
+                        Text(
+                            when {
+                                stoppedSaving -> "正在保存"
+                                recording -> "停止回录"
+                                else -> "开始回录"
+                            },
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(
                         onClick = { viewModel.requestSave() },
@@ -239,6 +251,8 @@ fun HomeScreen(
                     ) {
                         Text(
                             when {
+                                saving -> "正在保存…"
+                                stoppedSaving -> "正在保存刚才的片段…"
                                 !recording -> "开始后可保存最近 $rewind 秒"
                                 savable <= 0 -> "暂无可保存画面"
                                 else -> "保存最近 $savable 秒"

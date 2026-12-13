@@ -14,9 +14,9 @@ android {
         applicationId = "com.highlightrecorder"
         minSdk = 26
         targetSdk = 35
-        // D-97：上传进行中关掉删除时原件保留（修订版；升级路径 code 递增）
-        versionCode = 16
-        versionName = "1.3.2-d97"
+        // D-99：保存进行中长按一次即停止采集（写盘续完）；code 递增以覆盖 D-97/16
+        versionCode = 17
+        versionName = "1.3.3-d99"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

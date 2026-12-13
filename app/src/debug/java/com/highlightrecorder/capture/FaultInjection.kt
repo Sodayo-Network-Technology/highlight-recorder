@@ -13,6 +13,9 @@ import com.highlightrecorder.BuildConfig
  *  - debug.hltest.drop_output = 1         → 丢弃编码器输出（持续，模拟永久卡死）
  *  - debug.hltest.drop_until_restart = 1  → 丢弃输出直到下一次编码器重启
  *    （模拟「重启能治好」的卡死：重启后输出恢复）
+ *  - debug.hltest.save_delay_ms = N       → 保存写盘前先等 N 毫秒（0..20000）
+ *    D-99：让「保存进行中长按停止」在真实设备/模拟器上稳定落在写盘窗口内；
+ *    rc/release 变体没有这个能力（同名占位恒返回 0）。
  *
  * drop_until_restart 是「一次性」：重启后即使属性仍为 1 也不再重新武装，必须先把
  * 属性清 0 再置 1（新的上升沿）才会再次注入——否则恢复后 400ms 又被丢弃，永远
@@ -22,6 +25,7 @@ object FaultInjection {
 
     private const val PROP_DROP_OUTPUT = "debug.hltest.drop_output"
     private const val PROP_DROP_UNTIL_RESTART = "debug.hltest.drop_until_restart"
+    private const val PROP_SAVE_DELAY = "debug.hltest.save_delay_ms"
 
     @Volatile
     var dropEncoderOutput: Boolean = false
@@ -29,6 +33,11 @@ object FaultInjection {
 
     @Volatile
     var dropUntilRestart: Boolean = false
+        private set
+
+    /** D-99：保存写盘前的测试延迟（毫秒）；仅 debug 变体读得到。 */
+    @Volatile
+    var saveDelayMs: Long = 0L
         private set
 
     /** 测试注入点：默认读 Android SystemProperties；单测可替换为内存表。 */
@@ -47,6 +56,7 @@ object FaultInjection {
         if (now - lastRefreshMs < 400) return
         lastRefreshMs = now
         dropEncoderOutput = propertyReader(PROP_DROP_OUTPUT) == "1"
+        saveDelayMs = propertyReader(PROP_SAVE_DELAY)?.toLongOrNull()?.coerceIn(0L, 20_000L) ?: 0L
         val until = propertyReader(PROP_DROP_UNTIL_RESTART) == "1"
         if (!until) {
             // 属性被清掉：允许下一次 0→1 重新注入。
@@ -61,6 +71,9 @@ object FaultInjection {
     /** 编码器输出是否应被丢弃（rc/release 或未注入时恒为 false）。 */
     fun shouldDropVideoOutput(): Boolean = dropEncoderOutput || dropUntilRestart
 
+    /** D-99：保存写盘前的测试延迟；未注入为 0（rc/release 变体恒为 0）。 */
+    fun saveWriteDelayMs(): Long = saveDelayMs
+
     /** 编码器重启即消费 until-restart 注入（模拟故障被重启治愈）。 */
     fun onEncoderRestarted() {
         if (!BuildConfig.DEBUG) return
@@ -74,6 +87,7 @@ object FaultInjection {
         untilRestartEdgeConsumed = false
         dropEncoderOutput = false
         dropUntilRestart = false
+        saveDelayMs = 0L
     }
 
     /** 单测：绕过 400ms 节流刷新一次（保留已消费的上升沿状态）。 */

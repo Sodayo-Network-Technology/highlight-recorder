@@ -7,5 +7,6 @@ package com.highlightrecorder.capture
 object FaultInjection {
     fun refresh() = Unit
     fun shouldDropVideoOutput(): Boolean = false
+    fun saveWriteDelayMs(): Long = 0L
     fun onEncoderRestarted() = Unit
 }
