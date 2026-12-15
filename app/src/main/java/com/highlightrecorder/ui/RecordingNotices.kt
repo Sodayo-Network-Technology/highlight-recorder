@@ -276,6 +276,11 @@ data class ClipUploadStatus(
     val tone: ClipStatusTone,
     /** 是否有可查看的上传记录。 */
     val hasRecord: Boolean,
+    /**
+     * D-105：已上传任务实际送出的文件名（片库卡在「已上传到 X」下补充显示）。
+     * 未完成或没有记录文件名时为 null，不用片名/时间推算。
+     */
+    val uploadedFileName: String? = null,
 )
 
 private fun targetLabel(t: UploadTarget?): String {
@@ -316,7 +321,12 @@ fun clipUploadStatus(
         } else {
             "已上传到「$target」；另有 ${others.size} 项${waitingText(others.first())}"
         }
-        return ClipUploadStatus(text, ClipStatusTone.DONE, hasRecord = true)
+        return ClipUploadStatus(
+            text,
+            ClipStatusTone.DONE,
+            hasRecord = true,
+            uploadedFileName = done.first().fileName.takeIf { it.isNotBlank() },
+        )
     }
     val labels = others.map(::waitingText).distinct()
     val text = if (others.size == 1 || labels.size == 1) {

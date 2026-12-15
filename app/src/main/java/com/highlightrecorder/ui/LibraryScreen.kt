@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -43,8 +44,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.highlightrecorder.R
 import com.highlightrecorder.data.VideoItem
 import com.highlightrecorder.data.VideoRepository
 import com.highlightrecorder.upload.AndroidUploadRuntime
@@ -145,9 +150,13 @@ fun LibraryScreen(
 
     /** 把每一段的结果分别记下来（部分成功时逐段反馈，不只给一个总数）。 */
     fun resultText(outcome: ManualUploadOutcome): String = when (outcome) {
-        is ManualUploadOutcome.Queued -> "已加入上传记录" + if (outcome.otherTargetTaskCount > 0) {
-            "（此前有 ${outcome.otherTargetTaskCount} 项送往其他接收位置）"
-        } else ""
+        // D-105：结果卡同时给出这次任务的待上传文件名（就是实际送出的名字）。
+        is ManualUploadOutcome.Queued -> buildString {
+            append(context.getString(R.string.library_result_queued_with_file_name, outcome.fileName))
+            if (outcome.otherTargetTaskCount > 0) {
+                append("（此前有 ${outcome.otherTargetTaskCount} 项送往其他接收位置）")
+            }
+        }
         is ManualUploadOutcome.AlreadyDone -> "这个接收位置上已上传过，不重复发送"
         is ManualUploadOutcome.AlreadyTracked -> "记录里已有这一段（${rawStateText(outcome.state)}），不重复加入"
         is ManualUploadOutcome.Rejected -> when (outcome.reason) {
@@ -507,6 +516,19 @@ private fun ClipRow(
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                 )
+                // D-105：已上传的片库卡补上实际送出的文件名；可选中、不截断。
+                status.uploadedFileName?.let { fileName ->
+                    SelectionContainer {
+                        Text(
+                            stringResource(R.string.library_uploaded_file_name, fileName),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.semantics {
+                                contentDescription = "上传时文件名：$fileName"
+                            },
+                        )
+                    }
+                }
                 if (!selectionMode) {
                     Row {
                         TextButton(onClick = onShare) { Text("分享") }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
@@ -27,14 +28,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.annotation.StringRes
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.highlightrecorder.R
 import com.highlightrecorder.upload.UploadSettings
 import com.highlightrecorder.upload.UploadTarget
 import com.highlightrecorder.upload.UploadWaitKind
@@ -144,6 +152,12 @@ private fun TaskCard(
     var frozenNew by remember { mutableStateOf<UploadTarget?>(null) }
     val saved = task.savedTarget()
     val context = LocalContext.current
+    // D-105：只有用户点击「复制文件名」时才写系统剪贴板，且只写这一个名称。
+    val systemClipboard = LocalClipboardManager.current
+    val textClipboard = remember(systemClipboard) {
+        TextClipboard { _, text -> systemClipboard.setText(AnnotatedString(text)) }
+    }
+    val copiedToast = stringResource(R.string.upload_copy_file_name_done)
     // 已完成任务的原件是否还在本机：真实查询文件是否存在（不按历史开关猜）
     var originalPresent by remember(task.clientUploadId, task.contentUri) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(task.clientUploadId, task.contentUri, task.state) {
@@ -174,31 +188,51 @@ private fun TaskCard(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    task.fileName,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                Spacer(Modifier.weight(1f))
                 // 状态与颜色按持久化的 state/hold 分类(五种等待原因彼此独立)
-                val (label, color) = when (waitKindOf(task)) {
-                    UploadWaitKind.DONE -> "已上传" to MaterialTheme.colorScheme.primary
-                    UploadWaitKind.FAILED -> "失败" to MaterialTheme.colorScheme.error
-                    UploadWaitKind.AUTH_SUSPECT -> "认证已暂停" to MaterialTheme.colorScheme.error
-                    UploadWaitKind.TARGET_UNCLEAR -> "需确认目标" to MaterialTheme.colorScheme.error
-                    UploadWaitKind.RESULT_UNKNOWN -> "需确认结果" to MaterialTheme.colorScheme.error
-                    UploadWaitKind.AUTO_UPLOAD_OFF -> "自动上传已关闭" to MaterialTheme.colorScheme.onSurfaceVariant
-                    UploadWaitKind.NETWORK_BACKOFF -> "自动重试中" to MaterialTheme.colorScheme.tertiary
+                val statusColor = when (waitKindOf(task)) {
+                    UploadWaitKind.DONE -> MaterialTheme.colorScheme.primary
+                    UploadWaitKind.FAILED -> MaterialTheme.colorScheme.error
+                    UploadWaitKind.AUTH_SUSPECT -> MaterialTheme.colorScheme.error
+                    UploadWaitKind.TARGET_UNCLEAR -> MaterialTheme.colorScheme.error
+                    UploadWaitKind.RESULT_UNKNOWN -> MaterialTheme.colorScheme.error
+                    UploadWaitKind.AUTO_UPLOAD_OFF -> MaterialTheme.colorScheme.onSurfaceVariant
+                    UploadWaitKind.NETWORK_BACKOFF -> MaterialTheme.colorScheme.tertiary
                     UploadWaitKind.RUNNABLE ->
                         if (task.state == UploadTaskEntity.STATE_UPLOADING) {
-                            "上传中" to MaterialTheme.colorScheme.tertiary
+                            MaterialTheme.colorScheme.tertiary
                         } else {
-                            "排队中" to MaterialTheme.colorScheme.onSurfaceVariant
+                            MaterialTheme.colorScheme.onSurfaceVariant
                         }
                 }
-                Text(label, color = color, style = MaterialTheme.typography.labelLarge)
+                Text(
+                    stringResource(uploadStatusTextRes(task)),
+                    color = statusColor,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+
+            // D-105：文件名是第一识别信息。DONE 显示实际送出的「上传时文件名」；
+            // 待传/上传中/重试/暂停/失败/结果未确认只显示「待上传文件名」。
+            if (task.state == UploadTaskEntity.STATE_DONE) {
+                val doneFileName = displayFileName(task)
+                Text(
+                    stringResource(
+                        if (doneFileName == null) R.string.upload_done_guidance_missing_name
+                        else R.string.upload_done_guidance,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                DisplayFileNameBlock(
+                    labelRes = uploadFileNameLabelRes(task),
+                    fileName = doneFileName,
+                )
+            } else {
+                DisplayFileNameBlock(
+                    labelRes = uploadFileNameLabelRes(task),
+                    fileName = displayFileName(task),
+                )
             }
 
             val progress = if (task.sizeBytes > 0) {
@@ -222,8 +256,9 @@ private fun TaskCard(
             }
             Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             // D-96：每条任务如实显示发往哪里、原件会怎样
+            // D-105：接收位置只决定文件保存到哪里，明示它不是审核人。
             Text(
-                "接收位置：${targetText(saved)}",
+                stringResource(R.string.upload_receive_location, targetText(saved)),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -260,6 +295,18 @@ private fun TaskCard(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // D-105：用户主动点击才复制；只复制这一个上传文件名，不自动写剪贴板。
+                if (displayFileName(task) != null) {
+                    TextButton(onClick = {
+                        if (copyFileName(textClipboard, task.fileName)) {
+                            android.widget.Toast.makeText(
+                                context,
+                                copiedToast,
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }) { Text(stringResource(R.string.upload_copy_file_name)) }
+                }
                 // 可逐项重试的状态;认证暂停的「重试」=受限鉴权探测,不直接上传。
                 // 上传中/已完成不提供重试
                 if (task.state in listOf(
@@ -346,6 +393,40 @@ private fun TaskCard(
                 TextButton(onClick = { confirmRemove = false }) { Text("取消") }
             },
         )
+    }
+}
+
+/**
+ * D-105：文件名显示块。可选中的完整名称（不截断、自动换行），并带 contentDescription；
+ * 任务没有记录文件名时如实写「文件名未记录」，不造名称。
+ */
+@Composable
+private fun DisplayFileNameBlock(@StringRes labelRes: Int, fileName: String?) {
+    val label = stringResource(labelRes)
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (fileName == null) {
+            Text(
+                stringResource(R.string.upload_file_name_missing),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            SelectionContainer {
+                Text(
+                    fileName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                    softWrap = true,
+                    maxLines = Int.MAX_VALUE,
+                    modifier = Modifier.semantics { contentDescription = "$label：$fileName" },
+                )
+            }
+        }
     }
 }
 
