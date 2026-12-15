@@ -2,12 +2,15 @@ package com.highlightrecorder.upload.auth
 
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
+import com.highlightrecorder.BuildConfig
 import com.highlightrecorder.testing.FakeDataStore
+import com.highlightrecorder.upload.BaseUrlValidator
 import com.highlightrecorder.upload.UploadSettingsAccess
 import com.highlightrecorder.upload.UploadSettingsRepository
 import com.highlightrecorder.upload.UploadSettingsUpdateResult
 import java.io.FileNotFoundException
 import kotlinx.coroutines.test.runTest
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -36,12 +39,42 @@ class PairingCoordinatorTest {
     private val exchanges = ArrayList<Pair<String, String>>() // (site, pair_code)
     private val saved = ArrayList<Pair<String, String>>() // (base, deviceName)
 
+    // 配对业务使用 BaseUrlValidator 允许的公网 HTTPS 测试域名（rc/release 变体
+    // 拒绝 loopback HTTP）；测试内拦截器把这些域名的请求转到本地 MockWebServer，
+    // 只隔离传输，不改动任何生产地址校验或网络规则。
+    private val oldSiteAddress = "https://old-drive.example.com"
+    private val newSiteAddress = "https://new-drive.example.com"
+    private val siteRouting = HashMap<String, MockWebServer>()
+
     @Before
     fun setUp() {
         exchanges.clear()
         saved.clear()
         siteA = MockWebServer()
         siteB = MockWebServer()
+        siteRouting["old-drive.example.com"] = siteA
+        siteRouting["new-drive.example.com"] = siteB
+    }
+
+    /** 仅测试夹具：把公网 HTTPS 测试域名的请求重写到本地 MockWebServer 的 loopback HTTP。 */
+    private fun loopbackRoutingInterceptor(): Interceptor = Interceptor { chain ->
+        val request = chain.request()
+        val server = siteRouting[request.url.host.lowercase()]
+        if (server == null) {
+            chain.proceed(request)
+        } else {
+            val local = server.url("/")
+            val rewritten = request.newBuilder()
+                .url(
+                    request.url.newBuilder()
+                        .scheme(local.scheme)
+                        .host(local.host)
+                        .port(local.port)
+                        .build(),
+                )
+                .build()
+            chain.proceed(rewritten)
+        }
     }
 
     @After
@@ -72,7 +105,11 @@ class PairingCoordinatorTest {
         exchangeAt = { base, code, name ->
             val client = DevicePairingClient(
                 baseUrl = base,
-                client = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).readTimeout(5, TimeUnit.SECONDS).build(),
+                client = OkHttpClient.Builder()
+                    .connectTimeout(5, TimeUnit.SECONDS)
+                    .readTimeout(5, TimeUnit.SECONDS)
+                    .addInterceptor(loopbackRoutingInterceptor())
+                    .build(),
             )
             client.exchange(code, name)
         },
@@ -89,8 +126,8 @@ class PairingCoordinatorTest {
     fun `submitting right after changing the address exchanges only with the new site`() = runTest {
         siteA.start()
         siteB.start()
-        val a = siteA.url("/").toString().trimEnd('/')
-        val b = siteB.url("/").toString().trimEnd('/')
+        val a = oldSiteAddress
+        val b = newSiteAddress
         enqueueOk(siteB, 9501)
         val repo = repo(a)
         assertEquals("precondition: persisted address is the old site", a, repo.snapshot().serverUrl)
@@ -110,8 +147,8 @@ class PairingCoordinatorTest {
     fun `address save failure exchanges nothing and never falls back to the old site`() = runTest {
         siteA.start()
         siteB.start()
-        val a = siteA.url("/").toString().trimEnd('/')
-        val b = siteB.url("/").toString().trimEnd('/')
+        val a = oldSiteAddress
+        val b = newSiteAddress
         enqueueOk(siteA, 1)
         enqueueOk(siteB, 2)
         val repo = repo(a, writeFailure = FileNotFoundException("EACCES"))
@@ -131,8 +168,8 @@ class PairingCoordinatorTest {
     fun `read back address mismatch refuses to exchange`() = runTest {
         siteA.start()
         siteB.start()
-        val a = siteA.url("/").toString().trimEnd('/')
-        val b = siteB.url("/").toString().trimEnd('/')
+        val a = oldSiteAddress
+        val b = newSiteAddress
         enqueueOk(siteA, 1)
         val bogus = object : UploadSettingsAccess {
             override suspend fun update(transform: (com.highlightrecorder.upload.UploadSettings) -> com.highlightrecorder.upload.UploadSettings) =
@@ -153,8 +190,8 @@ class PairingCoordinatorTest {
     fun `incomplete or non hex pairing code is refused without any request`() = runTest {
         siteA.start()
         siteB.start()
-        val a = siteA.url("/").toString().trimEnd('/')
-        val b = siteB.url("/").toString().trimEnd('/')
+        val a = oldSiteAddress
+        val b = newSiteAddress
         val c = coordinator(repo(a))
         for (bad in listOf("0a1b2c3d", "0a1b2c3d4e5f", "0a1b2c3d4g", "0a1b2c3d4 ", "０a1b2c3d4e")) {
             val outcome = c.pair(bad, "test-phone-01", b)
@@ -179,7 +216,7 @@ class PairingCoordinatorTest {
     @Test
     fun `blank device name is refused without any request`() = runTest {
         siteB.start()
-        val b = siteB.url("/").toString().trimEnd('/')
+        val b = newSiteAddress
         val outcome = coordinator(repo("https://old.example.com")).pair("0a1b2c3d4e", "   ", b)
 
         assertEquals(PairingCoordinator.Reason.BAD_DEVICE_NAME, (outcome as PairingCoordinator.Outcome.Rejected).reason)
@@ -202,7 +239,7 @@ class PairingCoordinatorTest {
                 }
             }
         }
-        val b = siteB.url("/").toString().trimEnd('/')
+        val b = newSiteAddress
 
         val outcome = coordinator(repo("https://old.example.com")).pair("0a1b2c3d4e", "wrong-name", b)
 
@@ -218,7 +255,7 @@ class PairingCoordinatorTest {
     fun `exchange sends the normalized code and trimmed device name`() = runTest {
         siteB.start()
         enqueueOk(siteB, 3)
-        val b = siteB.url("/").toString().trimEnd('/')
+        val b = newSiteAddress
 
         val outcome = coordinator(repo("https://old.example.com")).pair(" 0A1B2C3D4E ", "  test-phone-01  ", b)
 
@@ -231,5 +268,30 @@ class PairingCoordinatorTest {
         assertFalse(body, body.contains("0A1B"))
         assertNotNull(saved.single().second)
         assertEquals("test-phone-01", saved.single().second)
+    }
+
+    // ---- 反例：地址策略本身未被削弱。rc/release 必须拒绝 loopback HTTP，
+    // 只有 debug 隔离旁路（BuildConfig.ALLOW_PRIVATE_BASE_URL）才放行。
+    @Test
+    fun `loopback http address is rejected outside the debug private url bypass`() = runTest {
+        siteA.start()
+        val loopback = siteA.url("/").toString().trimEnd('/')
+        val bypass = BuildConfig.DEBUG && BuildConfig.ALLOW_PRIVATE_BASE_URL
+        if (bypass) {
+            assertNotNull("debug bypass should admit loopback http: $loopback", BaseUrlValidator.validate(loopback))
+            enqueueOk(siteA, 42)
+            val outcome = coordinator(repo(oldSiteAddress)).pair("0a1b2c3d4e", "test-phone-01", loopback)
+            assertTrue(outcome is PairingCoordinator.Outcome.Success)
+            assertEquals(1, count(siteA))
+        } else {
+            assertNull("rc/release must reject loopback http: $loopback", BaseUrlValidator.validate(loopback))
+            val outcome = coordinator(repo(oldSiteAddress)).pair("0a1b2c3d4e", "test-phone-01", loopback)
+            assertEquals(
+                PairingCoordinator.Reason.BAD_ADDRESS,
+                (outcome as PairingCoordinator.Outcome.Rejected).reason,
+            )
+            assertEquals(0, count(siteA))
+            assertTrue("no credential saved", saved.isEmpty())
+        }
     }
 }
