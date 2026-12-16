@@ -95,10 +95,35 @@ class QueueCoordinator(private val rt: UploadRuntime) {
     }
 
     /**
+     * D-122：把旧版本遗留的孤儿暂停行(RETRY_WAIT + nextRetryAt=null + hold=null)归一化，
+     * 让启动协调、回前台与显式重试共用同一判定/归一化：
+     *  - 自动上传关闭时，自动任务只标 AUTO_UPLOAD_OFF(不探测、不发送)；
+     *  - 其余行落为显式认证暂停(AUTH_SUSPECT + HOLD_AUTH_SUSPECT)，保留重试计数、
+     *    错误文本与目标快照，随后由同一受限探测决定是否恢复。
+     */
+    private suspend fun normalizeLegacyPausedRows() {
+        val legacy = rt.repo.pending().filter { isLegacyPausedRow(it) }
+        if (legacy.isEmpty()) return
+        normalizeLegacyRows(legacy, autoUploadOn = rt.settings().enabled)
+    }
+
+    private suspend fun normalizeLegacyRows(tasks: List<UploadTaskEntity>, autoUploadOn: Boolean) {
+        tasks.forEach { task ->
+            if (!task.manual && !autoUploadOn) {
+                rt.repo.markAutoUploadOff(task.clientUploadId)
+            } else {
+                rt.repo.markAuthSuspect(task.clientUploadId, task.retryCount, task.lastError)
+            }
+        }
+    }
+
+    /**
      * 受限鉴权探测后恢复:只有凭据被接受才恢复同目标的暂停任务。
      * 被拒绝/网络错误/无结论时任务保持暂停,且不发起任何上传。
+     * 旧版孤儿暂停行先归一化为 AUTH_SUSPECT，与回前台/显式重试走同一路径。
      */
     suspend fun recoverAuthByProbe(): AuthRecovery {
+        normalizeLegacyPausedRows()
         val paused = rt.repo.byStates(listOf(UploadTaskEntity.STATE_AUTH_SUSPECT))
         if (paused.isEmpty()) return AuthRecovery(probed = false, outcome = null, released = 0, remaining = 0)
         val outcome = probeAuth()
@@ -149,9 +174,7 @@ class QueueCoordinator(private val rt: UploadRuntime) {
         pending.forEach { task ->
             // 历史数据(D-89 之前):认证暂停与「上传未启用」都是 RETRY_WAIT 且无重试时刻,
             // 不能当普通离线任务重传——单独处理
-            val legacyPausedRow = task.state == UploadTaskEntity.STATE_RETRY_WAIT &&
-                task.nextRetryAt == null && task.hold == null
-            if (legacyPausedRow) legacyPaused.add(task) else runnable.add(task)
+            if (isLegacyPausedRow(task)) legacyPaused.add(task) else runnable.add(task)
         }
         val constraint = wifiOnly ?: settings.wifiOnly
         runnable.forEach { task ->
@@ -170,23 +193,24 @@ class QueueCoordinator(private val rt: UploadRuntime) {
         wifiOnly: Boolean,
         skip: Set<String>,
     ) {
-        val (turnedOff, toResolve) = tasks.partition { !it.manual && !autoUploadOn }
-        turnedOff.forEach { rt.repo.markAutoUploadOff(it.clientUploadId) }
+        val toResolve = tasks.filter { it.manual || autoUploadOn }
+        // 与 recoverAuthByProbe 共用归一化:自动上传关闭的自动任务 → AUTO_UPLOAD_OFF,
+        // 其余 → 显式认证暂停(AUTH_SUSPECT + HOLD_AUTH_SUSPECT)
+        normalizeLegacyRows(tasks, autoUploadOn)
         if (toResolve.isEmpty()) return
         when (probeAuth()) {
             AuthProbeOutcome.ACCEPTED -> {
                 val binding = rt.binding()
                 toResolve.forEach { task ->
                     if (matchesCurrentTarget(task, binding) && task.clientUploadId !in skip) {
-                        rt.repo.resetForRetry(task.clientUploadId)
-                        rt.scheduler.enqueue(task.clientUploadId, wifiOnly)
+                        if (rt.repo.releaseAuthSuspect(task.clientUploadId) != null) {
+                            rt.scheduler.enqueue(task.clientUploadId, wifiOnly)
+                        }
                     }
                 }
             }
-            // 凭据确实被拒或无法使用:落为认证暂停,交由探测/重新配对/用户操作恢复
-            AuthProbeOutcome.REJECTED_AUTH, AuthProbeOutcome.TARGET_INVALID ->
-                toResolve.forEach { rt.repo.markAuthSuspect(it.clientUploadId, it.retryCount, it.lastError) }
-            // 无结论:原样保留,不重传
+            // 已归一化为 AUTH_SUSPECT:凭据仍被拒/无法使用/无结论时保持暂停,不重传
+            AuthProbeOutcome.REJECTED_AUTH, AuthProbeOutcome.TARGET_INVALID,
             AuthProbeOutcome.NO_BINDING, AuthProbeOutcome.NETWORK_ERROR, AuthProbeOutcome.REJECTED_OTHER -> Unit
         }
     }

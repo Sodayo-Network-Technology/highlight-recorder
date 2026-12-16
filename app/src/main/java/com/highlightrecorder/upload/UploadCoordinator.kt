@@ -45,8 +45,11 @@ object UploadCoordinator {
     fun reconcile(context: Context) {
         val rt = runtime(context)
         scope.launch {
-            runCatching { QueueCoordinator(rt).reconcile() }
-                .onFailure { FileLogger.log(TAG, "reconcile failed", it) }
+            runCatching {
+                val recovery = QueueCoordinator(rt).reconcile()
+                // 启动协调刚探测过时共享给回前台节流,避免 onCreate/onResume 连续重复探测
+                if (recovery.probed) lastForegroundProbeAt = rt.now()
+            }.onFailure { FileLogger.log(TAG, "reconcile failed", it) }
         }
     }
 

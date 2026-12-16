@@ -26,6 +26,17 @@ enum class UploadWaitKind {
     DONE,
 }
 
+/**
+ * D-122：旧版本遗留的「孤儿暂停行」——RETRY_WAIT 且既无下一次重试时刻也无 hold
+ * (D-89 之前的认证暂停与「上传未启用」都写成这样，无法区分)。
+ * 只有这种行需要归一化为显式认证暂停；正常定时重试(nextRetryAt!=null)与已有 hold
+ * 的行不属于旧行特征，保持原契约处理。
+ */
+internal fun isLegacyPausedRow(task: UploadTaskEntity): Boolean =
+    task.state == UploadTaskEntity.STATE_RETRY_WAIT &&
+        task.nextRetryAt == null &&
+        task.hold == null
+
 fun waitKindOf(task: UploadTaskEntity): UploadWaitKind = when (task.state) {
     UploadTaskEntity.STATE_DONE -> UploadWaitKind.DONE
     UploadTaskEntity.STATE_FAILED -> UploadWaitKind.FAILED
