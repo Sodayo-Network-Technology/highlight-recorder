@@ -264,25 +264,32 @@ class UploadTaskRunner(private val rt: UploadRuntime) {
      * 只在直接成功路径执行;弱确认路径永不删除(契约 §7/E3)。
      */
     private suspend fun cleanupOriginalAfterDone(task: UploadTaskEntity, deleteOnAtStart: Boolean) {
-        if (task.deleteOriginalOnSuccess != true || !deleteOnAtStart) return
         val taskId = task.clientUploadId
+        if (task.deleteOriginalOnSuccess != true || !deleteOnAtStart) {
+            recordCleanup(taskId, UploadTaskEntity.ORIGINAL_CLEANUP_KEPT)
+            return
+        }
         val latest = try {
             rt.settings()
         } catch (c: CancellationException) {
+            withContext(NonCancellable) { recordCleanup(taskId, UploadTaskEntity.ORIGINAL_CLEANUP_KEPT) }
             rt.log("原件保留：清理前任务被取消（任务 $taskId）")
             throw c
         } catch (t: Throwable) {
             rt.log("原件保留：上传后读取设置失败（任务 $taskId）", t)
+            recordCleanup(taskId, UploadTaskEntity.ORIGINAL_CLEANUP_KEPT)
             return
         }
         if (!latest.deleteAfterUpload) {
             rt.log("原件保留：上传结束时「上传成功后删除本地原件」未开启（上传期间被关闭，或设置读取失败按关闭处理）（任务 $taskId）")
+            recordCleanup(taskId, UploadTaskEntity.ORIGINAL_CLEANUP_KEPT)
             return
         }
         // 读到「仍开着」之后才被取消:同样不动原件
         try {
             coroutineContext.ensureActive()
         } catch (c: CancellationException) {
+            withContext(NonCancellable) { recordCleanup(taskId, UploadTaskEntity.ORIGINAL_CLEANUP_KEPT) }
             rt.log("原件保留：清理前任务被取消（任务 $taskId）")
             throw c
         }
@@ -290,12 +297,29 @@ class UploadTaskRunner(private val rt: UploadRuntime) {
             rt.deleteOriginal(task.contentUri)
         } catch (t: Throwable) {
             rt.log("原件保留：删除失败（任务 $taskId）", t)
+            recordCleanup(taskId, UploadTaskEntity.ORIGINAL_CLEANUP_FAILED)
             return
         }
         if (rows > 0) {
+            recordCleanup(taskId, UploadTaskEntity.ORIGINAL_CLEANUP_DELETED)
             rt.log("原件已删除（任务 $taskId）")
         } else {
+            recordCleanup(taskId, UploadTaskEntity.ORIGINAL_CLEANUP_UNKNOWN)
             rt.log("原件未删除：本次删除影响行数为 0，没有删到本机文件（任务 $taskId）")
+        }
+    }
+
+    /**
+     * D-120 #6：把清理结果写回任务行（不改 DONE、不触发重传），Room Flow 随即推送给
+     * 上传记录页，让「原件」状态在删除完成后自动刷新。记录失败只记日志，不影响已成功的上传。
+     */
+    private suspend fun recordCleanup(taskId: String, state: String) {
+        try {
+            rt.repo.markOriginalCleanup(taskId, state)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            rt.log("原件清理结果记录失败（任务 $taskId）", t)
         }
     }
 }

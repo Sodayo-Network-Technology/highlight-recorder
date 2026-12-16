@@ -80,6 +80,9 @@ class InMemoryUploadTaskDao : UploadTaskDao {
 
     override fun observeAll(): Flow<List<UploadTaskEntity>> = state
 
+    override suspend fun listByContentUri(uri: String): List<UploadTaskEntity> =
+        rows.values.filter { it.contentUri == uri }
+
     override suspend fun resetForRetry(id: String) {
         val row = rows[id] ?: return
         rows[id] = row.copy(

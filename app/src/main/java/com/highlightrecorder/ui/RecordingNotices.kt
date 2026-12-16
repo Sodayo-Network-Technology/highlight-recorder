@@ -351,6 +351,27 @@ fun confirmOriginalLine(deleteChosen: Boolean): NoticeLine =
         NoticeLine("原件保留在本机")
     }
 
+/** 上传记录里已完成任务的本机原件实查结果（openInputStream 的结果，不按开关推断）。 */
+enum class OriginalPresence { PRESENT, ABSENT, UNKNOWN }
+
+/**
+ * D-120 #6：上传记录里 DONE 任务的原件状态行。
+ * 清理结果（[UploadTaskEntity.originalCleanupState]）优先；历史/未落结果的行按实查结果。
+ * 保留、已删除、删除失败、无法确认四种情况分别如实显示。
+ */
+fun doneOriginalLine(cleanupState: String?, presence: OriginalPresence?): NoticeLine = when (cleanupState) {
+    UploadTaskEntity.ORIGINAL_CLEANUP_DELETED -> NoticeLine("原件：已删除")
+    UploadTaskEntity.ORIGINAL_CLEANUP_KEPT -> NoticeLine("原件：在本机")
+    UploadTaskEntity.ORIGINAL_CLEANUP_FAILED -> NoticeLine("原件删除失败", warning = true)
+    UploadTaskEntity.ORIGINAL_CLEANUP_UNKNOWN -> NoticeLine("无法确认原件", warning = true)
+    else -> when (presence) {
+        OriginalPresence.PRESENT -> NoticeLine("原件：在本机")
+        OriginalPresence.ABSENT -> NoticeLine("原件：已删除")
+        OriginalPresence.UNKNOWN -> NoticeLine("无法确认原件", warning = true)
+        null -> NoticeLine("原件：正在核对本机文件…")
+    }
+}
+
 /** 上传记录里未完成任务的原件去向：按这条任务入队时确认的去向与全局开关现在是否仍开着。 */
 fun taskOriginalLine(task: UploadTaskEntity, deleteAfterUploadNow: Boolean): NoticeLine = when {
     task.deleteOriginalOnSuccess == null ->

@@ -173,6 +173,46 @@ class UploadTaskRepository(private val dao: UploadTaskDao) {
         )
     }
 
+    /**
+     * D-120 #6：记录上传成功后的原件清理结果（不改变 DONE 状态、不触发重传）。
+     * 同一 contentUri 可能关联多条已完成任务，它们指向同一个本机原件：
+     *  - 任一任务确认删除（DELETED）后，同一原件的其他 DONE 任务同步标为 DELETED；
+     *  - 某任务删除影响行数为 0（UNKNOWN）时，若同原件已有任务确认删除，则同样标为 DELETED。
+     */
+    suspend fun markOriginalCleanup(id: String, state: String): UploadTaskEntity? {
+        val current = dao.byId(id) ?: return null
+        val now = System.currentTimeMillis()
+        val siblings = dao.listByContentUri(current.contentUri)
+        val effective = if (state == UploadTaskEntity.ORIGINAL_CLEANUP_UNKNOWN &&
+            siblings.any {
+                it.state == UploadTaskEntity.STATE_DONE &&
+                    it.originalCleanupState == UploadTaskEntity.ORIGINAL_CLEANUP_DELETED
+            }
+        ) {
+            UploadTaskEntity.ORIGINAL_CLEANUP_DELETED
+        } else {
+            state
+        }
+        val updated = current.copy(originalCleanupState = effective, updatedAt = now)
+        dao.update(updated)
+        if (effective == UploadTaskEntity.ORIGINAL_CLEANUP_DELETED) {
+            siblings.forEach { row ->
+                if (row.clientUploadId != id &&
+                    row.state == UploadTaskEntity.STATE_DONE &&
+                    row.originalCleanupState != UploadTaskEntity.ORIGINAL_CLEANUP_DELETED
+                ) {
+                    dao.update(
+                        row.copy(
+                            originalCleanupState = UploadTaskEntity.ORIGINAL_CLEANUP_DELETED,
+                            updatedAt = now,
+                        ),
+                    )
+                }
+            }
+        }
+        return updated
+    }
+
     private suspend fun mutate(id: String, transform: (UploadTaskEntity) -> UploadTaskEntity): UploadTaskEntity? {
         val current = dao.byId(id) ?: return null
         val next = transform(current).copy(updatedAt = System.currentTimeMillis())

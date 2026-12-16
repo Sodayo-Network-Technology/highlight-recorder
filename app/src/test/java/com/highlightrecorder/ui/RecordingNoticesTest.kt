@@ -389,6 +389,26 @@ class RecordingNoticesTest {
         assertTrue(t.copy(deleteOriginalOnSuccess = true).willDeleteOriginal(true))
     }
 
+    // ---- D-120 #6：上传记录 DONE 行的原件状态文案（清理结果优先，历史行按实查）
+    @Test
+    fun `done original line distinguishes deleted kept failed and unconfirmed`() {
+        assertEquals("原件：已删除", doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_DELETED, null).text)
+        assertFalse(doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_DELETED, null).warning)
+        assertEquals("原件：在本机", doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, null).text)
+        assertFalse(doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, null).warning)
+        assertEquals("原件删除失败", doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_FAILED, null).text)
+        assertTrue(doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_FAILED, null).warning)
+        assertEquals("无法确认原件", doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_UNKNOWN, null).text)
+        assertTrue(doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_UNKNOWN, null).warning)
+
+        // 历史/未落结果的行：按实查结果；查询失败如实显示无法确认
+        assertEquals("原件：正在核对本机文件…", doneOriginalLine(null, null).text)
+        assertEquals("原件：在本机", doneOriginalLine(null, OriginalPresence.PRESENT).text)
+        assertEquals("原件：已删除", doneOriginalLine(null, OriginalPresence.ABSENT).text)
+        assertEquals("无法确认原件", doneOriginalLine(null, OriginalPresence.UNKNOWN).text)
+        assertTrue(doneOriginalLine(null, OriginalPresence.UNKNOWN).warning)
+    }
+
     @Test
     fun `raw state text covers every persisted state`() {
         listOf(

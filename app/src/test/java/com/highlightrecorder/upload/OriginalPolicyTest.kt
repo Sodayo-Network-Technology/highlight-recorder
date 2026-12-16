@@ -474,6 +474,134 @@ class OriginalPolicyTest {
         assertEquals(0, rt.deleted.size)
     }
 
+    // ---- D-120 #6（RED）：清理完成后必须再发出一次任务行更新，UI 才能在不重进页面的情况下刷新
+    @Test
+    fun `flow publishes a task update after the original is deleted`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        val emissions = ArrayList<List<UploadTaskEntity>>()
+        var emissionsAtDelete = -1
+        val collector = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+            rt.repo.observeTasks().collect { emissions += it }
+        }
+        rt.onDeleteOriginal = { uri ->
+            emissionsAtDelete = emissions.size
+            if (rt.files.remove(uri) != null) 1 else 0
+        }
+
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+        kotlinx.coroutines.yield()
+
+        assertTrue("cleanup ran and published at least one prior state", emissionsAtDelete > 0)
+        assertTrue(
+            "a task update must be published after deleteOriginal (atDelete=$emissionsAtDelete, total=${emissions.size})",
+            emissions.size > emissionsAtDelete,
+        )
+        // DONE 必须先于清理发出（不把 DONE 推迟到删除之后）
+        val lastBeforeDelete = emissions[emissionsAtDelete - 1].single { it.clientUploadId == "task-d96" }
+        assertEquals(UploadTaskEntity.STATE_DONE, lastBeforeDelete.state)
+        assertEquals(UploadTaskEntity.ORIGINAL_CLEANUP_DELETED, dao.byId("task-d96")!!.originalCleanupState)
+        collector.cancel()
+    }
+
+    // ---- D-120 #6：v5→v6 迁移入口（仅加可空列，不改旧行）
+    @Test
+    fun `migration five to six is declared for the cleanup state column`() {
+        val m = com.highlightrecorder.upload.db.UploadDatabase.MIGRATION_5_6
+        assertEquals(5, m.startVersion)
+        assertEquals(6, m.endVersion)
+    }
+
+    // ---- D-120 #6：清理结果持久化（已删除/保留/失败/无法确认），不改 DONE、不重传
+    @Test
+    fun `cleanup outcomes are recorded on the done task row`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = false))
+        deleteOn()
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+        assertEquals(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, dao.byId("task-d96")!!.originalCleanupState)
+    }
+
+    @Test
+    fun `delete failure is recorded as failed and keeps the done task`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        rt.onDeleteOriginal = { throw IOException("delete failed (test)") }
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+        assertEquals(UploadTaskEntity.STATE_DONE, dao.byId("task-d96")!!.state)
+        assertEquals(UploadTaskEntity.ORIGINAL_CLEANUP_FAILED, dao.byId("task-d96")!!.originalCleanupState)
+    }
+
+    @Test
+    fun `zero affected rows is recorded as unknown and keeps the done task`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        rt.onDeleteOriginal = { 0 }
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+        assertEquals(UploadTaskEntity.STATE_DONE, dao.byId("task-d96")!!.state)
+        assertEquals(UploadTaskEntity.ORIGINAL_CLEANUP_UNKNOWN, dao.byId("task-d96")!!.originalCleanupState)
+    }
+
+    @Test
+    fun `switching delete off in flight records the original as kept`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        rt.client.onUpload = { call ->
+            turnDeleteOff()
+            "file-" + call.fileName
+        }
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+        assertEquals(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, dao.byId("task-d96")!!.originalCleanupState)
+    }
+
+    @Test
+    fun `settings read failure records the original as kept`() = runBlocking {
+        setUpClip()
+        dao.put(row(policy = true))
+        deleteOn()
+        rt.onSettingsCall = { call -> if (call >= 2) throw IOException("settings unreadable (test)") else null }
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-d96", 0))
+        assertEquals(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, dao.byId("task-d96")!!.originalCleanupState)
+    }
+
+    // ---- D-120 #6：同一原件（同一 contentUri）关联多任务，清理后各行状态一致
+    @Test
+    fun `multiple done tasks sharing one original all end up deleted`() = runBlocking {
+        setUpClip()
+        dao.put(row(id = "task-a", policy = true, state = UploadTaskEntity.STATE_DONE))
+        dao.put(row(id = "task-b", policy = true, state = UploadTaskEntity.STATE_DONE))
+        deleteOn()
+
+        // A 成功删除本机原件；B 随后清理时影响行数为 0（原件已被同一原件的另一任务删除）
+        rt.repo.markOriginalCleanup("task-a", UploadTaskEntity.ORIGINAL_CLEANUP_DELETED)
+        rt.repo.markOriginalCleanup("task-b", UploadTaskEntity.ORIGINAL_CLEANUP_UNKNOWN)
+
+        assertEquals(UploadTaskEntity.ORIGINAL_CLEANUP_DELETED, dao.byId("task-a")!!.originalCleanupState)
+        assertEquals(
+            "sibling task sees the same original as deleted",
+            UploadTaskEntity.ORIGINAL_CLEANUP_DELETED,
+            dao.byId("task-b")!!.originalCleanupState,
+        )
+    }
+
+    @Test
+    fun `already done sibling task is updated when another task deletes the shared original`() = runBlocking {
+        setUpClip()
+        dao.put(row(id = "task-a", policy = true))
+        dao.put(row(id = "task-b", policy = true, state = UploadTaskEntity.STATE_DONE))
+        deleteOn()
+
+        assertEquals(RunOutcome.SUCCESS, runner.run("task-a", 0))
+
+        assertEquals(UploadTaskEntity.ORIGINAL_CLEANUP_DELETED, dao.byId("task-a")!!.originalCleanupState)
+        assertEquals(UploadTaskEntity.ORIGINAL_CLEANUP_DELETED, dao.byId("task-b")!!.originalCleanupState)
+        assertEquals("deletion happened exactly once", listOf(uri), rt.deleted)
+    }
+
     @Test
     fun `cancellation after the settings read still keeps the original`() = runBlocking {
         setUpClip()

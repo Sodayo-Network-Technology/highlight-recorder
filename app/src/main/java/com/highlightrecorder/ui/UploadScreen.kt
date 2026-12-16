@@ -158,14 +158,24 @@ private fun TaskCard(
         TextClipboard { _, text -> systemClipboard.setText(AnnotatedString(text)) }
     }
     val copiedToast = stringResource(R.string.upload_copy_file_name_done)
-    // 已完成任务的原件是否还在本机：真实查询文件是否存在（不按历史开关猜）
-    var originalPresent by remember(task.clientUploadId, task.contentUri) { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(task.clientUploadId, task.contentUri, task.state) {
-        if (task.state == UploadTaskEntity.STATE_DONE) {
+    // 已完成任务的原件是否还在本机：真实查询文件是否存在（不按历史开关猜）。
+    // D-120 #6：清理完成后 UploadTaskRunner 会把结果写回 originalCleanupState，
+    // Room Flow 推送新行 → key 变化 → 自动刷新，无需重进页面；不再据此推断开关。
+    var originalPresent by remember(task.clientUploadId, task.contentUri) {
+        mutableStateOf<OriginalPresence?>(null)
+    }
+    LaunchedEffect(task.clientUploadId, task.contentUri, task.state, task.originalCleanupState) {
+        if (task.state == UploadTaskEntity.STATE_DONE && task.originalCleanupState == null) {
             originalPresent = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openInputStream(android.net.Uri.parse(task.contentUri))?.use { it.read() >= 0 } ?: false
-                }.getOrDefault(false)
+                try {
+                    val stream = context.contentResolver.openInputStream(android.net.Uri.parse(task.contentUri))
+                    if (stream == null) OriginalPresence.ABSENT
+                    else stream.use { OriginalPresence.PRESENT }
+                } catch (e: java.io.FileNotFoundException) {
+                    OriginalPresence.ABSENT
+                } catch (e: Exception) {
+                    OriginalPresence.UNKNOWN
+                }
             }
         }
     }
@@ -265,11 +275,7 @@ private fun TaskCard(
             // 已完成的任务：按本机文件的真实是否存在说明（不按当时的开关推断）；
             // 未完成的任务：按这条任务入队时确认的去向说明。
             val originalLine = if (task.state == UploadTaskEntity.STATE_DONE) {
-                when (originalPresent) {
-                    true -> NoticeLine("原件：在本机")
-                    false -> NoticeLine("原件：已不在本机", warning = true)
-                    null -> NoticeLine("原件：正在核对本机文件…")
-                }
+                doneOriginalLine(task.originalCleanupState, originalPresent)
             } else {
                 taskOriginalLine(task, deleteAfterUploadNow)
             }

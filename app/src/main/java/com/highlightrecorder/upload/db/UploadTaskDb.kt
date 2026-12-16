@@ -75,6 +75,12 @@ data class UploadTaskEntity(
      * 执行时还要求全局开关此刻仍为开启，见 [willDeleteOriginal]。
      */
     val deleteOriginalOnSuccess: Boolean? = null,
+    /**
+     * D-120 #6：上传成功（DONE）之后的原件清理结果，独立于 DONE 状态本身。
+     * null=尚未得出结论/历史行（随后由 UI 实查本机文件）；取值见 ORIGINAL_CLEANUP_*。
+     * 清理完成后由 UploadTaskRunner 写回，Room Flow 推送让上传记录页自动刷新。
+     */
+    val originalCleanupState: String? = null,
 ) {
     /**
      * 这条任务直接上传成功后是否删除本机原件。两个条件缺一不可：
@@ -111,6 +117,19 @@ data class UploadTaskEntity(
         const val HOLD_AUTO_UPLOAD_OFF = "AUTO_UPLOAD_OFF"
         const val HOLD_TARGET_UNCLEAR = "TARGET_UNCLEAR"
         const val HOLD_RESULT_UNKNOWN = "RESULT_UNKNOWN"
+
+        /** D-120 #6：原件清理结果（[UploadTaskEntity.originalCleanupState]）。 */
+        /** 已删除：删除调用影响了至少一行（原件已从本机移除）。 */
+        const val ORIGINAL_CLEANUP_DELETED = "DELETED"
+
+        /** 保留：任务未确认删除、设置未开启、读取设置失败或清理前被取消，原件未动。 */
+        const val ORIGINAL_CLEANUP_KEPT = "KEPT"
+
+        /** 删除失败：删除调用抛出异常，原件未被本应用删除。 */
+        const val ORIGINAL_CLEANUP_FAILED = "FAILED"
+
+        /** 无法确认：删除影响行数为 0，无法断言原件是否仍在本机。 */
+        const val ORIGINAL_CLEANUP_UNKNOWN = "UNKNOWN"
     }
 }
 
@@ -143,6 +162,10 @@ interface UploadTaskDao {
     @Query("SELECT * FROM upload_tasks ORDER BY createdAt DESC LIMIT 200")
     fun observeAll(): Flow<List<UploadTaskEntity>>
 
+    /** D-120 #6：同一本机原件可能关联多条任务（同一 contentUri）。 */
+    @Query("SELECT * FROM upload_tasks WHERE contentUri = :uri")
+    suspend fun listByContentUri(uri: String): List<UploadTaskEntity>
+
     @Query("UPDATE upload_tasks SET state = 'QUEUED', uploadedBytes = 0, uploadedParts = 0, lastError = NULL, nextRetryAt = NULL, hold = NULL WHERE clientUploadId = :id")
     suspend fun resetForRetry(id: String)
 
@@ -173,7 +196,7 @@ interface UploadTaskDao {
     }
 }
 
-@Database(entities = [UploadTaskEntity::class], version = 5, exportSchema = false)
+@Database(entities = [UploadTaskEntity::class], version = 6, exportSchema = false)
 abstract class UploadDatabase : RoomDatabase() {
 
     abstract fun dao(): UploadTaskDao
@@ -223,6 +246,16 @@ abstract class UploadDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * D-120 #6：v5→v6 无损迁移。只加一列可空的 originalCleanupState；
+         * 旧行保持 NULL（UI 仍按真实文件存在性核对），不回填、不改状态、不删行。
+         */
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE upload_tasks ADD COLUMN originalCleanupState TEXT")
+            }
+        }
+
         @Volatile
         private var instance: UploadDatabase? = null
 
@@ -232,7 +265,7 @@ abstract class UploadDatabase : RoomDatabase() {
                 UploadDatabase::class.java,
                 "upload_tasks.db",
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .build()
                 .also { instance = it }
         }
