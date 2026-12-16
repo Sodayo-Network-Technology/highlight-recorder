@@ -270,6 +270,109 @@ class PairingCoordinatorTest {
         assertEquals("test-phone-01", saved.single().second)
     }
 
+    /** 用受控 mock 站点兑换（与 coordinator() 相同的传输隔离，不改动地址规则）。 */
+    private fun mockExchange(): suspend (okhttp3.HttpUrl, String, String) -> PairingResult =
+        { base, code, name ->
+            val client = DevicePairingClient(
+                baseUrl = base,
+                client = OkHttpClient.Builder()
+                    .connectTimeout(5, TimeUnit.SECONDS)
+                    .readTimeout(5, TimeUnit.SECONDS)
+                    .addInterceptor(loopbackRoutingInterceptor())
+                    .build(),
+            )
+            client.exchange(code, name)
+        }
+
+    // ---- D-120 #5：服务端已接受、本机保存凭据失败 → 拒绝结果 + 可操作提示；不重试兑换
+    @Test
+    fun `credential save failure returns an actionable rejection without retrying the exchange`() = runTest {
+        siteB.start()
+        enqueueOk(siteB, 9601)
+        val b = newSiteAddress
+        var saveCalls = 0
+        val c = PairingCoordinator(
+            settingsRepo = repo(oldSiteAddress),
+            exchangeAt = mockExchange(),
+            save = { _, _, _ ->
+                saveCalls++
+                throw IllegalStateException("keystore unavailable (test)")
+            },
+        )
+
+        val outcome = c.pair("0a1b2c3d4e", "test-phone-01", b)
+
+        assertTrue("save failure must be mapped to a Rejected outcome", outcome is PairingCoordinator.Outcome.Rejected)
+        val rejected = outcome as PairingCoordinator.Outcome.Rejected
+        assertEquals(PairingCoordinator.Reason.CREDENTIAL_SAVE_FAILED, rejected.reason)
+        assertTrue("actionable hint: ${rejected.message}", rejected.message.contains("配对未完成"))
+        assertTrue("actionable hint mentions retry/new code: ${rejected.message}", rejected.message.contains("重新"))
+        assertEquals("save attempted once", 1, saveCalls)
+        val req = siteB.takeRequest(200, TimeUnit.MILLISECONDS)
+        assertNotNull("exchange happened once", req)
+        assertTrue(req!!.body.readUtf8().contains("\"pair_code\":\"0a1b2c3d4e\""))
+        assertEquals("consumed code must not be exchanged again", 0, count(siteB))
+        assertEquals(0, count(siteA))
+        assertTrue("no credential recorded on failure", saved.isEmpty())
+    }
+
+    // ---- D-120 #5：保存失败后换一张新码可以正常恢复配对
+    @Test
+    fun `after a credential save failure a new pairing code succeeds`() = runTest {
+        siteB.start()
+        enqueueOk(siteB, 9602)
+        enqueueOk(siteB, 9603)
+        val b = newSiteAddress
+        var failSave = true
+        val savedBases = ArrayList<Pair<String, String>>()
+        val c = PairingCoordinator(
+            settingsRepo = repo(oldSiteAddress),
+            exchangeAt = mockExchange(),
+            save = { _, base, name ->
+                if (failSave) throw IllegalStateException("keystore unavailable (test)")
+                savedBases += base.toString().trimEnd('/') to name
+            },
+        )
+
+        val first = c.pair("0a1b2c3d4e", "test-phone-01", b)
+        assertEquals(
+            PairingCoordinator.Reason.CREDENTIAL_SAVE_FAILED,
+            (first as PairingCoordinator.Outcome.Rejected).reason,
+        )
+        val firstReq = siteB.takeRequest(200, TimeUnit.MILLISECONDS)
+        assertNotNull(firstReq)
+        assertTrue(firstReq!!.body.readUtf8().contains("\"pair_code\":\"0a1b2c3d4e\""))
+        assertEquals("old code not retried", 0, count(siteB))
+
+        failSave = false
+        val second = c.pair("1a2b3c4d5f", "test-phone-01", b)
+
+        assertTrue(second is PairingCoordinator.Outcome.Success)
+        val secondReq = siteB.takeRequest(200, TimeUnit.MILLISECONDS)
+        assertNotNull(secondReq)
+        assertTrue(secondReq!!.body.readUtf8().contains("\"pair_code\":\"1a2b3c4d5f\""))
+        assertEquals("only the new code was exchanged", 0, count(siteB))
+        assertEquals(1, savedBases.size)
+        assertEquals(b, savedBases.single().first)
+    }
+
+    // ---- D-120 #5：协程取消必须透传，不得映射成业务拒绝结果
+    @Test
+    fun `cancellation during credential save propagates instead of returning a rejection`() = runTest {
+        siteB.start()
+        enqueueOk(siteB, 9604)
+        val b = newSiteAddress
+        val c = PairingCoordinator(
+            settingsRepo = repo(oldSiteAddress),
+            exchangeAt = mockExchange(),
+            save = { _, _, _ -> throw kotlinx.coroutines.CancellationException("cancelled (test)") },
+        )
+
+        val thrown = runCatching { c.pair("0a1b2c3d4e", "test-phone-01", b) }.exceptionOrNull()
+
+        assertTrue("CancellationException must propagate", thrown is kotlinx.coroutines.CancellationException)
+    }
+
     // ---- 反例：地址策略本身未被削弱。rc/release 必须拒绝 loopback HTTP，
     // 只有 debug 隔离旁路（BuildConfig.ALLOW_PRIVATE_BASE_URL）才放行。
     @Test

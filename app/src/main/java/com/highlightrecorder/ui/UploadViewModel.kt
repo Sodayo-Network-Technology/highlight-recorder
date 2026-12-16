@@ -115,7 +115,6 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
     fun pair(pairCode: String, deviceName: String, typedAddress: String) {
         if (_pairState.value.busy) return
         viewModelScope.launch {
-            _pairState.value = _pairState.value.copy(busy = true, error = null)
             val coordinator = PairingCoordinator(
                 settingsRepo = deps.settingsRepo,
                 exchangeAt = { base, code, name -> DevicePairingClient(base).exchange(code, name) },
@@ -133,17 +132,18 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 },
             )
-            val outcome = coordinator.pair(pairCode, deviceName, typedAddress)
-            when (outcome) {
-                is PairingCoordinator.Outcome.Success -> {
+            executePairing(
+                state = _pairState,
+                coordinator = coordinator,
+                pairCode = pairCode,
+                deviceName = deviceName,
+                typedAddress = typedAddress,
+                onSuccess = {
                     refreshPairState()
                     // 只恢复此前已确认、且目标等于本次绑定目标的任务;不碰这次手选的片段
                     UploadCoordinator.resumeAfterAuthRestored(getApplication())
-                    _pairState.value = _pairState.value.copy(busy = false, error = null)
-                }
-                is PairingCoordinator.Outcome.Rejected ->
-                    _pairState.value = _pairState.value.copy(busy = false, error = outcome.message)
-            }
+                },
+            )
         }
     }
 
@@ -283,5 +283,49 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
             UploadWaitKind.RUNNABLE ->
                 if (task.state == UploadTaskEntity.STATE_UPLOADING) "上传中" else "排队中"
         }
+    }
+}
+
+/**
+ * D-120 #5：执行一次配对并保证 `busy` 在成功、拒绝、未预期异常与协程取消时都能复位。
+ * 纯 Kotlin，便于 JVM 单测（不依赖 Android/Keystore）；生产由 [UploadViewModel.pair] 调用。
+ */
+internal suspend fun executePairing(
+    state: MutableStateFlow<UploadViewModel.PairUiState>,
+    coordinator: PairingCoordinator,
+    pairCode: String,
+    deviceName: String,
+    typedAddress: String,
+    onSuccess: () -> Unit,
+) {
+    state.value = state.value.copy(busy = true, error = null)
+    try {
+        val outcome = try {
+            coordinator.pair(pairCode, deviceName, typedAddress)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            // PairingCoordinator 已把业务失败映射为 Rejected；这里是最后的防线，
+            // 确保任何未预期异常都不会逃出 viewModelScope。
+            PairingCoordinator.Outcome.Rejected(
+                PairingCoordinator.Reason.EXCHANGE_FAILED,
+                "配对未完成：${e.message ?: e.javaClass.simpleName}",
+            )
+        }
+        when (outcome) {
+            is PairingCoordinator.Outcome.Success -> {
+                onSuccess()
+                state.value = state.value.copy(error = null)
+            }
+            is PairingCoordinator.Outcome.Rejected -> {
+                state.value = state.value.copy(error = outcome.message)
+            }
+        }
+    } catch (c: CancellationException) {
+        throw c
+    } catch (e: Exception) {
+        state.value = state.value.copy(error = "配对未完成：${e.message ?: e.javaClass.simpleName}")
+    } finally {
+        state.value = state.value.copy(busy = false)
     }
 }

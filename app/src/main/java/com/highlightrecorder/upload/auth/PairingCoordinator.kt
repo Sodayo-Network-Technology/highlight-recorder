@@ -58,6 +58,9 @@ class PairingCoordinator(
 
         /** 已向核对过的地址发起兑换，但被服务端或网络拒绝。 */
         EXCHANGE_FAILED,
+
+        /** 服务端已接受配对，但本机保存凭据失败：不激活、不重试兑换，提示重新配对。 */
+        CREDENTIAL_SAVE_FAILED,
     }
 
     sealed class Outcome {
@@ -103,7 +106,20 @@ class PairingCoordinator(
         } catch (e: Exception) {
             return Outcome.Rejected(Reason.EXCHANGE_FAILED, "配对失败：${e.message ?: e.javaClass.simpleName}")
         }
-        save(result, persisted, name)
+        try {
+            save(result, persisted, name)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            // D-120 #5：服务端已接受但本机凭据未能落盘（Keystore/加密异常）。
+            // DeviceTokenStore.save 先完成加密再单批写入，抛错时不会留下半写入身份；
+            // 地址已在兑换前按设计落盘，但未激活任何凭据。不重试已消耗的兑换码，
+            // 也不返回 Success，由用户用新码重试或重新生成配对码。
+            return Outcome.Rejected(
+                Reason.CREDENTIAL_SAVE_FAILED,
+                "配对未完成：本机保存凭据失败，请重试或重新生成配对码",
+            )
+        }
         return Outcome.Success(result, persisted)
     }
 
