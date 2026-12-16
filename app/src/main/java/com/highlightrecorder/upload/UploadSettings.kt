@@ -65,6 +65,13 @@ data class UploadSettings(
      */
     fun canAutoQueue(paired: Boolean): Boolean =
         enabled && serverUrlValid && (paired || token.isNotBlank())
+
+    /**
+     * 单个任务是否允许执行:「保存后自动上传」只控制保存即入队;
+     * 用户在片库显式挑段后创建的手动任务,即使自动上传关闭也应执行。
+     * 目标是否可信仍由 UploadWorker 的 TargetGuard 独立判定。
+     */
+    fun canRunTask(manual: Boolean): Boolean = enabled || manual
 }
 
 /** [UploadSettingsRepository.update] 的结果;仅 [Success] 表示变换已落盘。 */
@@ -80,9 +87,15 @@ sealed interface UploadSettingsUpdateResult {
  * 生产代码通过 [UploadSettingsRepository]`(Context)` 委托到
  * [Context.uploadDataStore]。DataStore 文件名与 key 保持不变。
  */
+/** 设置读写的最小接口（配对编排与测试替身共用；生产实现是 [UploadSettingsRepository]）。 */
+interface UploadSettingsAccess {
+    suspend fun update(transform: (UploadSettings) -> UploadSettings): UploadSettingsUpdateResult
+    suspend fun snapshot(): UploadSettings
+}
+
 class UploadSettingsRepository internal constructor(
     private val dataStore: DataStore<Preferences>,
-) {
+) : UploadSettingsAccess {
     constructor(context: Context) : this(context.uploadDataStore)
 
     private object Keys {
@@ -143,13 +156,13 @@ class UploadSettingsRepository internal constructor(
         // 非 I/O 终止路径:上面已上报并 emit 默认值,这里只阻止异常逃逸到 stateIn。
         .catch { }
 
-    suspend fun snapshot(): UploadSettings = settings.first()
+    override suspend fun snapshot(): UploadSettings = settings.first()
 
     /**
      * 写入设置。I/O 失败(含文件损坏)不向调用方抛出,以 [UploadSettingsUpdateResult]
      * 返回;失败时 DataStore 事务不提交,旧值保持不变。
      */
-    suspend fun update(
+    override suspend fun update(
         transform: (UploadSettings) -> UploadSettings,
     ): UploadSettingsUpdateResult {
         return try {

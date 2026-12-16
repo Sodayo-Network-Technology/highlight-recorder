@@ -1,3 +1,8 @@
 <resources>
-    <style name="Theme.HighlightRecorder" parent="android:Theme.Material.NoActionBar" />
+    <style name="Theme.HighlightRecorder" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0C1120</item>
+        <item name="android:statusBarColor">#0C1120</item>
+        <item name="android:navigationBarColor">#0C1120</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
 </resources>

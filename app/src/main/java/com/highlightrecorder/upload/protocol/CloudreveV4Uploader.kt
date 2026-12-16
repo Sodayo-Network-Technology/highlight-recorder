@@ -6,7 +6,6 @@ import com.highlightrecorder.upload.ErrorPolicy
 import com.highlightrecorder.upload.ErrorPolicy.Phase
 import com.highlightrecorder.upload.RetryDisposition
 import com.highlightrecorder.upload.UploadException
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -16,8 +15,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -25,11 +22,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlin.math.ceil
 
 /**
@@ -295,32 +289,34 @@ class CloudreveV4Uploader(
         val signed = request.newBuilder().apply {
             if (useCredentialHeaders) credentials.authHeaders().forEach { (k, v) -> header(k, v) }
         }.build()
-        http.newCall(signed).await().use { resp ->
+        // D-102：读响应体与关闭响应都在 OkHttp 线程上完成（见 awaitText）；受限鉴权探测与改投前的
+        // 落件核实（目录列表）会从主线程发起，不能再由调用方线程读 socket / 关闭连接
+        val resp = http.newCall(signed).awaitText()
+        val respCode = resp.code
+        val text = resp.text
+        if (respCode !in 200..299) {
             // body 只读一次;非 2xx 也可能携带 JSON envelope 业务码(设备端点拒绝路径实测形态)
-            val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                val env = parseEnvelope(text)
-                val business = env?.code?.takeIf { it != 0 }
-                throw UploadException(
-                    httpCode = resp.code,
-                    disposition = if (business != null) {
-                        ErrorPolicy.dispositionForBusiness(business)
-                    } else {
-                        ErrorPolicy.dispositionFor(resp.code, phase)
-                    },
-                    message = buildString {
-                        append("HTTP ${resp.code} [$phase]")
-                        if (business != null) append(" code=$business")
-                        env?.msg?.takeIf { it.isNotBlank() }?.let { append(": $it") }
-                        env?.correlationId?.let { append(" (correlation_id=$it)") }
-                    },
-                    retryAfterSeconds = if (resp.code == 429) resp.header("Retry-After")?.toLongOrNull() else null,
-                    businessCode = business,
-                    correlationId = env?.correlationId,
-                )
-            }
-            return resp.code to text
+            val env = parseEnvelope(text)
+            val business = env?.code?.takeIf { it != 0 }
+            throw UploadException(
+                httpCode = respCode,
+                disposition = if (business != null) {
+                    ErrorPolicy.dispositionForBusiness(business)
+                } else {
+                    ErrorPolicy.dispositionFor(respCode, phase)
+                },
+                message = buildString {
+                    append("HTTP $respCode [$phase]")
+                    if (business != null) append(" code=$business")
+                    env?.msg?.takeIf { it.isNotBlank() }?.let { append(": $it") }
+                    env?.correlationId?.let { append(" (correlation_id=$it)") }
+                },
+                retryAfterSeconds = if (respCode == 429) resp.headers["Retry-After"]?.toLongOrNull() else null,
+                businessCode = business,
+                correlationId = env?.correlationId,
+            )
         }
+        return respCode to text
     }
 
     /** Cloudreve 统一响应包裹 {code,data,msg,correlation_id}:业务码≠0 按契约 §7 分流。 */
@@ -425,19 +421,6 @@ class CloudreveV4Uploader(
 
     private fun JsonObject.long(vararg keys: String): Long? =
         keys.firstNotNullOfOrNull { k -> (this[k] as? JsonPrimitive)?.longOrNull }
-
-    private suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
-        cont.invokeOnCancellation { runCatching { cancel() } }
-        enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (cont.isActive) cont.resumeWithException(e)
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                cont.resume(response) { response.close() }
-            }
-        })
-    }
 
     companion object {
         /** 会话未返回 chunk_size 时的兜底分片大小(8MB)。 */

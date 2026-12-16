@@ -1,3 +1,26 @@
 <resources>
-    <string name="app_name">高光回录</string>
+    <string name="app_name">SODAYO 取证</string>
+
+    <!-- D-105：上传记录显示层（逐字简体；不把待传/重试/暂停写成已完成） -->
+    <string name="upload_status_queued">已加入队列，等待上传</string>
+    <string name="upload_status_uploading">正在上传</string>
+    <string name="upload_status_done">已上传到你的云盘</string>
+    <string name="upload_status_retry_wait">上传未完成，等待重试</string>
+    <string name="upload_status_auth_suspect">认证已暂停，需重新绑定后恢复</string>
+    <string name="upload_status_failed">上传失败</string>
+    <string name="upload_status_unresolved">上传结果未确认</string>
+    <string name="upload_status_auto_upload_off">自动上传已关闭，尚未上传</string>
+    <string name="upload_status_target_unclear">接收位置未确认，尚未上传</string>
+
+    <string name="upload_file_pending_label">待上传文件名</string>
+    <string name="upload_file_uploaded_label">上传时文件名</string>
+    <string name="upload_file_name_missing">文件名未记录</string>
+    <string name="upload_copy_file_name">复制文件名</string>
+    <string name="upload_copy_file_name_done">已复制文件名</string>
+    <string name="upload_done_guidance">已上传到你的云盘。请到 OA 原业务记录，按下方文件名关联并提交审核。</string>
+    <string name="upload_done_guidance_missing_name">已上传到你的云盘。本机没有记录上传时文件名，请到云盘核对名称后再到 OA 原业务记录关联并提交审核。</string>
+    <string name="upload_receive_location">接收位置：%1$s（接收位置不是审核人）</string>
+
+    <string name="library_uploaded_file_name">上传时文件名：%1$s</string>
+    <string name="library_result_queued_with_file_name">已加入上传记录（待上传文件名：%1$s）</string>
 </resources>

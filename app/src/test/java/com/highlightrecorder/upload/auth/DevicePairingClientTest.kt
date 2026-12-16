@@ -1,6 +1,8 @@
 package com.highlightrecorder.upload.auth
 
 import kotlinx.coroutines.test.runTest
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -80,5 +82,48 @@ class DevicePairingClientTest {
     fun `空配对码直接拒绝`() = runTest {
         server.start()
         client().exchange(" ", "P60")
+    }
+
+    /**
+     * D-102（DEFECT-D102-1）：服务端用「用完即关」的连接应答时，读响应体和关闭连接都不能落在调用方线程上。
+     * 配对运行在主线程，这两件事在主线程上做会抛 NetworkOnMainThreadException——而服务端此时已经激活设备、
+     * 签发并消耗了配对码，客户端却只能报「配对失败」。JVM 上没有主线程网络限制，所以这里直接核对线程。
+     */
+    @Test
+    fun `读响应体与关闭连接都不在调用方线程上完成`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .addHeader("Content-Type", "application/json")
+                .addHeader("Connection", "close")
+                .setBody("""{"code":0,"data":{"device_token":"sdkt_abc123","device_id":3,"expires_in":7776000,"scope":"ingest","ingest_uri":"cloudreve://my/移动端取证"}}"""),
+        )
+        server.start()
+        val caller = Thread.currentThread()
+        val doneOn = ArrayList<Pair<String, Thread>>()
+        val client = DevicePairingClient(
+            baseUrl = server.url("/"),
+            client = OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .eventListener(object : EventListener() {
+                    override fun responseBodyEnd(call: Call, byteCount: Long) {
+                        doneOn += "responseBodyEnd" to Thread.currentThread()
+                    }
+
+                    override fun callEnd(call: Call) {
+                        doneOn += "callEnd" to Thread.currentThread()
+                    }
+                })
+                .build(),
+        )
+
+        val r = client.exchange("a1b2c3d4e5", "XIAOMI-D102")
+
+        assertEquals("sdkt_abc123", r.token)
+        val names = doneOn.map { it.first }.toSet()
+        assertEquals(setOf("responseBodyEnd", "callEnd"), names)
+        doneOn.forEach { (what, thread) ->
+            assertTrue("$what ran on the caller thread", thread !== caller)
+        }
     }
 }

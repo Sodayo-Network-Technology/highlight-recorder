@@ -14,9 +14,9 @@ android {
         applicationId = "com.highlightrecorder"
         minSdk = 26
         targetSdk = 35
-        // PATCH-APK-03b：改投竞态收口（升级路径 code 递增）
-        versionCode = 13
-        versionName = "1.2.6"
+        // D-112：D-105 第二批上传时文件名显示与复制整合；code 递增以覆盖 1.3.3-d99/17
+        versionCode = 18
+        versionName = "1.3.4-d112"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

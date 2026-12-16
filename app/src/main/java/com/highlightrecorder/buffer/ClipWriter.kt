@@ -55,6 +55,13 @@ object ClipWriter {
         SaveSpaceGuard.shortfallMessage(SaveSpaceGuard.requiredBytes(payloadBytes), available)
             ?.let { throw ClipWriteException(it) }
 
+        // 先算出真正要写的包，再决定建不建音轨：视频长时间无输出时，音频可能全部落在
+        // 视频末帧上界之后（rebaseAudio 返回空）。若仍按未过滤的 audio.isNotEmpty()
+        // 建一条零样本音轨，MediaMuxer 收尾会失败、整段成片被删——这里改为纯视频保存。
+        val videoPackets = PtsRebaser.rebaseVideo(video)
+        require(videoPackets.isNotEmpty()) { "no decodable video packets (no keyframe in buffer)" }
+        val audioPackets = selectAudioForMux(audioFormat != null, audio, video)
+
         // 目标:API 29+ 走 MediaStore(PENDING),26-28 写公共目录
         var legacyFile: File? = null
         var pendingUri: Uri? = null
@@ -109,35 +116,30 @@ object ClipWriter {
         var ok = false
         try {
             val videoTrack = muxer.addTrack(videoFormat)
-            val audioTrack = if (audioFormat != null && audio.isNotEmpty()) {
-                muxer.addTrack(audioFormat)
+            val audioTrack = if (audioPackets.isNotEmpty()) {
+                muxer.addTrack(requireNotNull(audioFormat))
             } else {
                 -1
             }
             muxer.start()
 
             val info = android.media.MediaCodec.BufferInfo()
-            val videoPackets = PtsRebaser.rebaseVideo(video)
-            require(videoPackets.isNotEmpty()) { "no decodable video packets (no keyframe in buffer)" }
             for (p in videoPackets) {
                 info.set(0, p.size, p.ptsUs, if (p.isKeyFrame) android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
                 muxer.writeSampleData(videoTrack, java.nio.ByteBuffer.wrap(p.data), info)
             }
             if (audioTrack >= 0) {
-                val audioPackets = PtsRebaser.rebaseAudio(audio, video)
                 for (p in audioPackets) {
                     info.set(0, p.size, p.ptsUs, 0)
                     muxer.writeSampleData(audioTrack, java.nio.ByteBuffer.wrap(p.data), info)
                 }
                 // 诊断:音画不同步排查用(音频尾 - 视频尾 应接近 0)
-                if (audioPackets.isNotEmpty()) {
-                    com.highlightrecorder.data.FileLogger.log(
-                        TAG,
-                        "tracks: video ${videoPackets.size}pkts end=${videoPackets.last().ptsUs / 1000}ms, " +
-                            "audio ${audioPackets.size}pkts start=${audioPackets.first().ptsUs / 1000}ms " +
-                            "end=${audioPackets.last().ptsUs / 1000}ms",
-                    )
-                }
+                com.highlightrecorder.data.FileLogger.log(
+                    TAG,
+                    "tracks: video ${videoPackets.size}pkts end=${videoPackets.last().ptsUs / 1000}ms, " +
+                        "audio ${audioPackets.size}pkts start=${audioPackets.first().ptsUs / 1000}ms " +
+                        "end=${audioPackets.last().ptsUs / 1000}ms",
+                )
             }
             muxer.stop()
             ok = true
@@ -177,6 +179,21 @@ object ClipWriter {
                 }
             }
         }
+    }
+
+    /**
+     * 保存前选择要写入的音轨包：没有音频格式/没有音频包，或全部音频都落在视频上界
+     * 之后（视频长时间无输出、音频缓冲比视频更旧）时返回空——调用方据此不建音轨，
+     * 按纯视频保存。避免建一条零样本音轨导致 MediaMuxer 收尾失败、整段成片被删。
+     * 纯函数，供单元测试锁定（不依赖 Android 运行时）。
+     */
+    internal fun selectAudioForMux(
+        hasAudioFormat: Boolean,
+        audio: List<EncodedPacket>,
+        video: List<VideoSegment>,
+    ): List<EncodedPacket> {
+        if (!hasAudioFormat || audio.isEmpty() || video.isEmpty()) return emptyList()
+        return PtsRebaser.rebaseAudio(audio, video)
     }
 
     private fun querySize(context: Context, uri: Uri): Long {

@@ -108,6 +108,10 @@ class VideoEncoder(
                     // finally 又释放一次,导致部分机型中途收到配置包时
                     // 抛 "index N is not owned by client"(重复释放)
                     if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0) {
+                        // TEST-ONLY(debug 构建守门):丢弃输出模拟编码器真卡死,
+                        // 验证看门狗恢复;rc/release 恒为 false,不受影响。
+                        // 缓冲由 finally 统一释放,不泄漏。
+                        if (FaultInjection.shouldDropVideoOutput()) return
                         val buf = codec.getOutputBuffer(index)
                         if (buf != null) {
                             val data = ByteArray(info.size)

@@ -5,14 +5,25 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.highlightrecorder.data.SettingsCorruptionSignal
 import com.highlightrecorder.data.SettingsResetNoticeController
-import com.highlightrecorder.upload.BaseUrlValidator
+import com.highlightrecorder.upload.AndroidUploadRuntime
+import com.highlightrecorder.upload.AuthProbeOutcome
 import com.highlightrecorder.upload.Deps
+import com.highlightrecorder.upload.LandedCheck
+import com.highlightrecorder.upload.RetargetDecision
 import com.highlightrecorder.upload.UploadCoordinator
 import com.highlightrecorder.upload.UploadScheduler
 import com.highlightrecorder.upload.UploadSettings
 import com.highlightrecorder.upload.UploadSettingsUpdateResult
-import com.highlightrecorder.upload.savedTarget
+import com.highlightrecorder.upload.UploadTarget
+import com.highlightrecorder.upload.UploadWaitKind
+import com.highlightrecorder.upload.RetryResult
+import com.highlightrecorder.upload.RetargetResult
+import com.highlightrecorder.upload.RetargetService
+import com.highlightrecorder.upload.checkLanded
+import com.highlightrecorder.upload.decideRetarget
+import com.highlightrecorder.upload.waitKindOf
 import com.highlightrecorder.upload.auth.DevicePairingClient
+import com.highlightrecorder.upload.auth.PairingCoordinator
 import com.highlightrecorder.upload.db.UploadTaskEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,7 +65,14 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
         val expiresAtMs: Long = 0L,
         val busy: Boolean = false,
         val error: String? = null,
-    )
+        /** 配对时与网页端一致的设备名；旧数据缺失=null（不得用机型冒充）。 */
+        val deviceName: String? = null,
+        /** 服务端签发的可信接收位置（仅配对快照可用时非空）。 */
+        val targetLabel: String? = null,
+        val targetBase: String? = null,
+        val targetId: String? = null,
+        val ingestUri: String? = null,
+    ) { val targetVerified: Boolean get() = !targetId.isNullOrBlank() && !targetBase.isNullOrBlank() }
 
     private val _pairState = MutableStateFlow(PairUiState())
     val pairState: StateFlow<PairUiState> = _pairState
@@ -72,45 +90,60 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshPairState() {
         val store = deps.tokenStore
+        val snap = store.uploadSnapshot()
         _pairState.value = PairUiState(
             paired = store.isPaired(),
             deviceId = store.deviceId(),
             expiresAtMs = store.expiresAtMs(),
+            deviceName = store.deviceName(),
+            targetLabel = snap?.target?.label,
+            targetBase = snap?.target?.base,
+            targetId = snap?.target?.id,
+            ingestUri = snap?.ingestUri,
         )
     }
 
-    /** 用网页端生成的配对码兑换设备 Token;成功即保存(Keystore 加密)。
-     *  设备名必须与网页端发起配对时的名称一致(契约 §3.2,不符=403)。 */
-    fun pair(pairCode: String, deviceName: String) {
-        val code = pairCode.trim()
-        val name = deviceName.trim()
-        if (code.isEmpty() || name.isEmpty() || _pairState.value.busy) return
+    /**
+     * 用网页端生成的配对码兑换设备 Token;成功即保存(Keystore 加密)。
+     * 设备名必须与网页端发起配对时的名称一致(契约 §3.2,不符=403)。
+     *
+     * D-96：兑换地址取**调用方此刻显示的输入框内容** [typedAddress]，经
+     * [PairingCoordinator] 先落盘、再读回核对，只用核对过的地址兑换；
+     * 保存失败或读回不一致时不向任何站点兑换（不会退回旧地址）。
+     * 配对码只在本次调用的参数里传递，调用方传完即清空输入框。
+     */
+    fun pair(pairCode: String, deviceName: String, typedAddress: String) {
+        if (_pairState.value.busy) return
         viewModelScope.launch {
-            _pairState.value = _pairState.value.copy(busy = true, error = null)
-            try {
-                val settings = deps.settingsRepo.snapshot()
-                val base = BaseUrlValidator.validate(settings.serverUrl)
-                    ?: throw com.highlightrecorder.upload.auth.PairingException("请先填写有效的服务器地址(https 公网)")
-                val client = DevicePairingClient(base)
-                val result = client.exchange(code, name)
-                // PATCH-APK-03：token 与「本次已验证的 base + 目标身份」同批落盘
-                deps.tokenStore.save(
-                    token = result.token,
-                    deviceId = result.deviceId,
-                    ingestUri = result.ingestUri,
-                    expiresAtMs = result.expiresAtMs,
-                    pairBase = base.toString(),
-                    ingestTargetId = result.ingestTargetId,
-                    ingestTargetLabel = result.ingestTargetLabel,
-                )
-                refreshPairState()
-                // 配对成功立即恢复认证暂停/排队任务,不等下次 App 启动的 reconcile
-                // (兑现队列文案"重新配对成功后会自动继续上传")
-                UploadCoordinator.resumeAfterAuthRestored(getApplication())
-                _pairState.value = _pairState.value.copy(busy = false)
-            } catch (e: Exception) {
-                _pairState.value = _pairState.value.copy(busy = false, error = e.message ?: "配对失败")
-            }
+            val coordinator = PairingCoordinator(
+                settingsRepo = deps.settingsRepo,
+                exchangeAt = { base, code, name -> DevicePairingClient(base).exchange(code, name) },
+                save = { result, base, name ->
+                    // PATCH-APK-03：token 与「本次已验证的 base + 目标身份」同批落盘
+                    deps.tokenStore.save(
+                        token = result.token,
+                        deviceId = result.deviceId,
+                        ingestUri = result.ingestUri,
+                        expiresAtMs = result.expiresAtMs,
+                        pairBase = base.toString(),
+                        ingestTargetId = result.ingestTargetId,
+                        ingestTargetLabel = result.ingestTargetLabel,
+                        deviceName = name,
+                    )
+                },
+            )
+            executePairing(
+                state = _pairState,
+                coordinator = coordinator,
+                pairCode = pairCode,
+                deviceName = deviceName,
+                typedAddress = typedAddress,
+                onSuccess = {
+                    refreshPairState()
+                    // 只恢复此前已确认、且目标等于本次绑定目标的任务;不碰这次手选的片段
+                    UploadCoordinator.resumeAfterAuthRestored(getApplication())
+                },
+            )
         }
     }
 
@@ -138,6 +171,10 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
                 if (old.wifiOnly != next.wifiOnly) {
                     UploadCoordinator.onWifiOnlyChanged(getApplication(), next.wifiOnly)
                 }
+                // 重新开启自动上传:此前因关闭而停在队列里的自动任务当场恢复调度
+                if (!old.enabled && next.enabled) {
+                    UploadCoordinator.onAutoUploadEnabled(getApplication())
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -148,59 +185,76 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 当前配对的可信目标（未配对/旧配对缺身份 = null）。UI 用于展示改投目标。 */
-    fun currentTarget(): com.highlightrecorder.upload.UploadTarget? =
-        deps.tokenStore.uploadSnapshot()?.target
+    fun currentTarget(): UploadTarget? = deps.tokenStore.uploadSnapshot()?.target
 
-    /** 改投提示（单项确认结果；null=无）。 */
+    /** 队列页逐项操作的提示（结果；null=无）。 */
     private val _retargetNotice = MutableStateFlow<String?>(null)
     val retargetNotice: StateFlow<String?> = _retargetNotice
 
     fun clearRetargetNotice() { _retargetNotice.value = null }
 
+    private fun notice(text: String) { _retargetNotice.value = text }
+
+    private val taskActions by lazy {
+        RetargetService(AndroidUploadRuntime(getApplication(), deps), deps.uploadMutex)
+    }
+
     /**
-     * PATCH-APK-03b：单项确认改投。UI 把弹窗当时**冻结**的旧/新目标传进来，
-     * 在 uploadMutex 内重读任务与当前绑定后校验：绑定已变、任务被其他路径
-     * 改动、上传中/已完成一律拒绝——绝不把用户看到的目标替换成更新绑定。
+     * 单项确认改投。UI 把弹窗当时**冻结**的旧/新目标传进来。全部规则在
+     * [RetargetService]:绑定已变、任务被其他路径改动、上传中/已完成一律拒绝;
+     * 新目标就是原目标时不改写快照、不新建任务;结果不明的任务先在原目标核实
+     * 是否已落件,防改投造成重复。没有整队改投。
      */
-    fun retarget(id: String, expectedOld: com.highlightrecorder.upload.UploadTarget?, confirmedNew: com.highlightrecorder.upload.UploadTarget) {
+    fun retarget(id: String, expectedOld: UploadTarget?, confirmedNew: UploadTarget) {
         viewModelScope.launch {
-            val ok = deps.uploadMutex.withLock {
-                val task = deps.repo.byId(id) ?: return@withLock false
-                val actualOld = task.savedTarget()
-                val cur = deps.tokenStore.uploadSnapshot()?.target
-                if (!com.highlightrecorder.upload.canRetarget(
-                        taskState = task.state,
-                        expectedOld = expectedOld,
-                        actualOld = actualOld,
-                        confirmedNew = confirmedNew,
-                        currentTarget = cur,
-                    )
-                ) {
-                    return@withLock false
-                }
-                deps.repo.retarget(id, confirmedNew)
-            }
-            if (ok) {
-                UploadScheduler.enqueue(getApplication(), id, deps.settingsRepo.snapshot().wifiOnly)
-                _retargetNotice.value = "已按确认目标重新入队"
-            } else {
-                _retargetNotice.value = "任务或绑定已变化，未改投；请刷新后重新确认"
-            }
+            notice(
+                when (val r = taskActions.retarget(id, expectedOld, confirmedNew)) {
+                    RetargetResult.NotFound -> "任务已不存在，未改投"
+                    RetargetResult.UploadingOrDone -> "这一段正在上传或已上传，未改投"
+                    RetargetResult.Changed -> "任务或绑定已变化，未改投；请刷新后重新确认"
+                    is RetargetResult.SameTarget -> sameTargetText(r)
+                    is RetargetResult.LandedMarkedDone -> "已在原目标找到这一段，已标记为已上传；未改投，也没有重复上传"
+                    is RetargetResult.CannotVerify -> "无法确认这一段是否已在原目标落件（${r.reason}）；为避免重复上传，未改投"
+                    is RetargetResult.Retargeted ->
+                        if (r.verifiedNotLanded) "已在原目标确认未落件，已按新目标重新入队" else "已按确认目标重新入队"
+                },
+            )
         }
     }
 
-    /** 手动重试:重置状态后重新入队(服务端幂等键不变)。
-     *  PATCH-APK-03b：上传中/已完成不得被重试路径回退。 */
+    private fun sameTargetText(r: RetargetResult.SameTarget): String = when (r) {
+        RetargetResult.SameTarget.Requeued -> "目标没有变化，已按原任务重新排队"
+        is RetargetResult.SameTarget.AuthResumed -> authText(AuthProbeOutcome.ACCEPTED, r.released)
+        RetargetResult.SameTarget.AuthTargetDiffers -> authText(AuthProbeOutcome.ACCEPTED, 0)
+        is RetargetResult.SameTarget.AuthStillPaused -> authText(r.outcome, 0)
+        RetargetResult.SameTarget.AuthNothing -> "没有需要恢复的暂停任务"
+    }
+
+    private fun authText(outcome: AuthProbeOutcome, released: Int): String = when (outcome) {
+        AuthProbeOutcome.ACCEPTED ->
+            if (released > 0) "凭据已通过验证，继续上传 $released 项" else "凭据已通过验证，但这一段的目标与当前绑定不同；请逐项确认改投"
+        AuthProbeOutcome.REJECTED_AUTH -> "凭据仍被拒绝（设备可能已撤销，或账号被冻结、权限已回收），未上传"
+        AuthProbeOutcome.NO_BINDING -> "尚未绑定设备，未上传；请先完成配对"
+        AuthProbeOutcome.TARGET_INVALID -> "当前配对缺少可信目标，未上传；请重新配对"
+        AuthProbeOutcome.NETWORK_ERROR, AuthProbeOutcome.REJECTED_OTHER -> "暂时无法验证凭据（网络或其他错误），这一段仍保持暂停"
+    }
+
+    /**
+     * 手动重试:重置状态后重新入队(服务端幂等键不变)。上传中/已完成不得被重试路径回退;
+     * 认证暂停的任务不走直接上传:「重试」=受限鉴权探测,凭据被接受才恢复。
+     */
     fun retry(id: String) {
         viewModelScope.launch {
-            val task = deps.repo.byId(id) ?: return@launch
-            if (task.state == UploadTaskEntity.STATE_UPLOADING ||
-                task.state == UploadTaskEntity.STATE_DONE
-            ) {
-                return@launch
-            }
-            deps.repo.resetForRetry(id)
-            UploadScheduler.enqueue(getApplication(), id, deps.settingsRepo.snapshot().wifiOnly)
+            notice(
+                when (val r = taskActions.retry(id)) {
+                    RetryResult.NotFound, RetryResult.Ignored -> return@launch
+                    RetryResult.Requeued -> "已重新排队"
+                    is RetryResult.AuthResumed -> authText(AuthProbeOutcome.ACCEPTED, r.released)
+                    RetryResult.AuthTargetDiffers -> authText(AuthProbeOutcome.ACCEPTED, 0)
+                    is RetryResult.AuthStillPaused -> authText(r.outcome, 0)
+                    RetryResult.AuthNothing -> "没有需要恢复的暂停任务"
+                },
+            )
         }
     }
 
@@ -217,13 +271,61 @@ class UploadViewModel(app: Application) : AndroidViewModel(app) {
         private const val SETTINGS_SAVE_ERROR = "设置未能保存：存储不可写，请检查手机存储空间后重试"
         private const val SETTINGS_READ_ERROR = "设置读取失败：存储不可用，已回退默认配置"
 
-        fun stateLabel(state: String): String = when (state) {
-            UploadTaskEntity.STATE_QUEUED -> "排队中"
-            UploadTaskEntity.STATE_UPLOADING -> "上传中"
-            UploadTaskEntity.STATE_RETRY_WAIT -> "等待重试"
-            UploadTaskEntity.STATE_DONE -> "已上传"
-            UploadTaskEntity.STATE_UNRESOLVED -> "待人工确认"
-            else -> "失败"
+        /** 状态文案按持久化的状态与 hold 字段分类,不按 nextRetryAt 猜。 */
+        fun stateLabel(task: UploadTaskEntity): String = when (waitKindOf(task)) {
+            UploadWaitKind.DONE -> "已上传"
+            UploadWaitKind.FAILED -> "失败"
+            UploadWaitKind.AUTH_SUSPECT -> "认证已暂停"
+            UploadWaitKind.AUTO_UPLOAD_OFF -> "自动上传已关闭"
+            UploadWaitKind.TARGET_UNCLEAR -> "需确认目标"
+            UploadWaitKind.RESULT_UNKNOWN -> "需确认结果"
+            UploadWaitKind.NETWORK_BACKOFF -> "自动重试中"
+            UploadWaitKind.RUNNABLE ->
+                if (task.state == UploadTaskEntity.STATE_UPLOADING) "上传中" else "排队中"
         }
+    }
+}
+
+/**
+ * D-120 #5：执行一次配对并保证 `busy` 在成功、拒绝、未预期异常与协程取消时都能复位。
+ * 纯 Kotlin，便于 JVM 单测（不依赖 Android/Keystore）；生产由 [UploadViewModel.pair] 调用。
+ */
+internal suspend fun executePairing(
+    state: MutableStateFlow<UploadViewModel.PairUiState>,
+    coordinator: PairingCoordinator,
+    pairCode: String,
+    deviceName: String,
+    typedAddress: String,
+    onSuccess: () -> Unit,
+) {
+    state.value = state.value.copy(busy = true, error = null)
+    try {
+        val outcome = try {
+            coordinator.pair(pairCode, deviceName, typedAddress)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            // PairingCoordinator 已把业务失败映射为 Rejected；这里是最后的防线，
+            // 确保任何未预期异常都不会逃出 viewModelScope。
+            PairingCoordinator.Outcome.Rejected(
+                PairingCoordinator.Reason.EXCHANGE_FAILED,
+                "配对未完成：${e.message ?: e.javaClass.simpleName}",
+            )
+        }
+        when (outcome) {
+            is PairingCoordinator.Outcome.Success -> {
+                onSuccess()
+                state.value = state.value.copy(error = null)
+            }
+            is PairingCoordinator.Outcome.Rejected -> {
+                state.value = state.value.copy(error = outcome.message)
+            }
+        }
+    } catch (c: CancellationException) {
+        throw c
+    } catch (e: Exception) {
+        state.value = state.value.copy(error = "配对未完成：${e.message ?: e.javaClass.simpleName}")
+    } finally {
+        state.value = state.value.copy(busy = false)
     }
 }

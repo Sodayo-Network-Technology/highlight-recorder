@@ -45,6 +45,7 @@ class DeviceTokenStore(context: Context) {
         pairBase: String? = null,
         ingestTargetId: String? = null,
         ingestTargetLabel: String? = null,
+        deviceName: String? = null,
     ) = synchronized(PAIR_LOCK) {
         val cipher = Cipher.getInstance(TRANSFORM)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
@@ -58,6 +59,7 @@ class DeviceTokenStore(context: Context) {
             .putString(KEY_PAIR_BASE, pairBase)
             .putString(KEY_INGEST_TARGET_ID, ingestTargetId)
             .putString(KEY_INGEST_TARGET_LABEL, ingestTargetLabel)
+            .putString(KEY_DEVICE_NAME, deviceName?.trim()?.takeIf { it.isNotEmpty() })
             .apply()
         Unit
     }
@@ -78,8 +80,11 @@ class DeviceTokenStore(context: Context) {
         val id = prefs.getString(KEY_INGEST_TARGET_ID, null) ?: return@synchronized null
         val uri = prefs.getString(KEY_INGEST_URI, null) ?: return@synchronized null
         val target = UploadTarget(b, id, prefs.getString(KEY_INGEST_TARGET_LABEL, null))
-        PairedUploadSnapshot(target, uri, t, deviceId()).takeIf { it.usable() }
+        PairedUploadSnapshot(target, uri, t, deviceId(), deviceName()).takeIf { it.usable() }
     }
+
+    /** 配对时使用的设备名；旧数据未记录时返回 null（UI 不得用机型冒充）。 */
+    fun deviceName(): String? = prefs.getString(KEY_DEVICE_NAME, null)?.takeIf { it.isNotBlank() }
 
     fun isPaired(): Boolean = token() != null
 
@@ -132,5 +137,6 @@ class DeviceTokenStore(context: Context) {
         private const val KEY_PAIR_BASE = "pair_base"
         private const val KEY_INGEST_TARGET_ID = "ingest_target_id"
         private const val KEY_INGEST_TARGET_LABEL = "ingest_target_label"
+        private const val KEY_DEVICE_NAME = "device_name"
     }
 }

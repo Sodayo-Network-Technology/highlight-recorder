@@ -18,6 +18,7 @@ import android.view.WindowManager
 import android.widget.Toast
 import com.highlightrecorder.data.SettingsHolder
 import com.highlightrecorder.service.RecordingService
+import com.highlightrecorder.service.RecordingSession.Phase
 import kotlin.math.abs
 
 /**
@@ -35,6 +36,36 @@ class OverlayManager(private val context: Context) {
         /** 位置同时按屏幕比例存一份,旋转后按比例还原,避免绝对像素坐标出屏/跑偏。 */
         private const val KEY_XF = "pos_x_frac"
         private const val KEY_YF = "pos_y_frac"
+
+        /** D-95：应用自身在前台时隐藏悬浮球，避免遮挡首页/片库/设置；进入游戏/他人应用再显示。 */
+        @Volatile private var appForeground = false
+        @Volatile private var active: OverlayManager? = null
+
+        fun setAppInForeground(foreground: Boolean) {
+            appForeground = foreground
+            active?.let { mgr ->
+                if (foreground) {
+                    mgr.hide()
+                } else if (phase().capturing()) {
+                    mgr.show()
+                }
+            }
+        }
+
+        /** 录制服务的会话阶段（出错按空闲处理：悬浮球手势只看采集是否还在进行）。 */
+        private fun phase(): Phase = when (val s = RecordingService.state.value) {
+            is RecordingService.State.Recording -> Phase.RECORDING
+            is RecordingService.State.Saving -> Phase.SAVING
+            is RecordingService.State.StoppedSaving -> Phase.STOPPED_SAVING
+            else -> Phase.IDLE
+        }
+
+        /** 采集是否仍在进行（保存中也算：长按停止依旧有效）。 */
+        private fun Phase.capturing(): Boolean = this == Phase.RECORDING || this == Phase.SAVING
+    }
+
+    init {
+        active = this
     }
 
     private val wm = context.getSystemService(WindowManager::class.java)
@@ -44,6 +75,9 @@ class OverlayManager(private val context: Context) {
     private var button: FloatingButtonView? = null
     private var lp: WindowManager.LayoutParams? = null
 
+    /** 本次悬浮球显示期间已经发出过停止请求：之后的手势一律吞掉，等采集真正停下。 */
+    private var stopIssued = false
+
     val isShowing: Boolean get() = button != null
 
     fun canDraw(): Boolean = Settings.canDrawOverlays(context)
@@ -51,6 +85,7 @@ class OverlayManager(private val context: Context) {
     @SuppressLint("ClickableViewAccessibility")
     fun show() {
         if (button != null) return
+        if (appForeground) return
         if (!canDraw()) {
             Log.w(TAG, "no overlay permission")
             return
@@ -73,8 +108,9 @@ class OverlayManager(private val context: Context) {
             clampedX = (prefs.getFloat(KEY_XF, 0f) * maxX).toInt().coerceIn(0, maxX)
             clampedY = (prefs.getFloat(KEY_YF, 0.3f) * maxY).toInt().coerceIn(0, maxY)
         } else {
-            clampedX = prefs.getInt(KEY_X, dp(16)).coerceIn(0, maxX)
-            clampedY = prefs.getInt(KEY_Y, dp(200)).coerceIn(0, maxY)
+            // D-95：新用户默认贴右侧中下部，避开游戏左侧摇杆与首页核心内容。
+            clampedX = (screenW - dp(64)).coerceIn(0, maxX)
+            clampedY = (screenH * 0.62f).toInt().coerceIn(0, maxY)
         }
 
         val params = WindowManager.LayoutParams(
@@ -93,7 +129,8 @@ class OverlayManager(private val context: Context) {
         view.alpha = settings.overlayAlpha
         view.scaleX = settings.overlayScale
         view.scaleY = settings.overlayScale
-        view.setRecording(RecordingService.state.value == RecordingService.State.Recording)
+        view.setRecording(phase().capturing())
+        stopIssued = false
         attachTouch(view, params)
 
         wm.addView(view, params)
@@ -210,28 +247,43 @@ class OverlayManager(private val context: Context) {
     }
 
     private fun onClick() {
-        if (RecordingService.state.value == RecordingService.State.Recording) {
-            context.startService(
+        when (FloatingBallPolicy.tap(stopIssued, phase())) {
+            FloatingBallPolicy.Tap.SAVE -> context.startService(
                 Intent(context, RecordingService::class.java).setAction(RecordingService.ACTION_SAVE),
             )
-        } else {
-            Toast.makeText(context, "未在录制,长按开始", Toast.LENGTH_SHORT).show()
+            FloatingBallPolicy.Tap.WAIT_SAVING -> Toast.makeText(
+                context, "正在保存,请稍候;长按可停止回录", Toast.LENGTH_SHORT,
+            ).show()
+            FloatingBallPolicy.Tap.SWALLOWED -> Unit
+            FloatingBallPolicy.Tap.NOT_RECORDING ->
+                Toast.makeText(context, "未在录制,长按开始", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun onLongPress() {
-        if (RecordingService.state.value == RecordingService.State.Recording) {
-            context.startService(
-                Intent(context, RecordingService::class.java).setAction(RecordingService.ACTION_STOP),
-            )
-            Toast.makeText(context, "已停止循环录制", Toast.LENGTH_SHORT).show()
-        } else {
-            // 开始录制需要 MediaProjection 同意,只能由 Activity 发起:拉起主界面走引导
-            val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launch)
-                Toast.makeText(context, "请在 App 内确认开始录制", Toast.LENGTH_SHORT).show()
+        when (FloatingBallPolicy.longPress(stopIssued, phase())) {
+            FloatingBallPolicy.LongPress.STOP -> {
+                // 先记下已发停止：服务处理 ACTION_STOP 前收到的手势不再触发保存/再次停止
+                stopIssued = true
+                val saving = phase() == Phase.SAVING
+                context.startService(
+                    Intent(context, RecordingService::class.java).setAction(RecordingService.ACTION_STOP),
+                )
+                Toast.makeText(
+                    context,
+                    if (saving) "已停止回录,正在保存刚才的片段" else "已停止回录",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+            FloatingBallPolicy.LongPress.SWALLOWED -> Unit
+            FloatingBallPolicy.LongPress.OPEN_APP -> {
+                // 开始录制需要 MediaProjection 同意,只能由 Activity 发起:拉起主界面走引导
+                val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(launch)
+                    Toast.makeText(context, "请在 App 内确认开始录制", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
