@@ -19,6 +19,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -40,6 +41,9 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.highlightrecorder.R
@@ -60,6 +64,16 @@ fun UploadScreen(viewModel: UploadViewModel, onBack: () -> Unit) {
     val retargetNotice by viewModel.retargetNotice.collectAsState()
     val currentTarget = viewModel.currentTarget()
     val context = LocalContext.current
+    // D-121 2.2：回到前台时刷新已完成行的当前原件可读性（只随生命周期事件，不高频轮询）
+    var presenceRefresh by remember { mutableStateOf(0) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) presenceRefresh += 1
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     // PATCH-APK-03：改投结果提示（成功/冲突/无目标）
     LaunchedEffect(retargetNotice) {
         retargetNotice?.let {
@@ -121,6 +135,7 @@ fun UploadScreen(viewModel: UploadViewModel, onBack: () -> Unit) {
                 task,
                 currentTarget = currentTarget,
                 deleteAfterUploadNow = settings.deleteAfterUpload,
+                presenceRefresh = presenceRefresh,
                 onRetry = { viewModel.retry(task.clientUploadId) },
                 onRetarget = { old, new -> viewModel.retarget(task.clientUploadId, old, new) },
                 onRemove = { viewModel.remove(task.clientUploadId) },
@@ -141,6 +156,7 @@ private fun TaskCard(
     task: UploadTaskEntity,
     currentTarget: UploadTarget?,
     deleteAfterUploadNow: Boolean,
+    presenceRefresh: Int,
     onRetry: () -> Unit,
     onRetarget: (UploadTarget?, UploadTarget) -> Unit,
     onRemove: () -> Unit,
@@ -161,11 +177,19 @@ private fun TaskCard(
     // 已完成任务的原件是否还在本机：真实查询文件是否存在（不按历史开关猜）。
     // D-120 #6：清理完成后 UploadTaskRunner 会把结果写回 originalCleanupState，
     // Room Flow 推送新行 → key 变化 → 自动刷新，无需重进页面；不再据此推断开关。
+    // D-121 2.2：KEPT 只表示清理时的历史决定，当前是否仍可读仍需实查；
+    // 进入页面（新组合）、清理结果更新、回到前台时刷新。
     var originalPresent by remember(task.clientUploadId, task.contentUri) {
         mutableStateOf<OriginalPresence?>(null)
     }
-    LaunchedEffect(task.clientUploadId, task.contentUri, task.state, task.originalCleanupState) {
-        if (task.state == UploadTaskEntity.STATE_DONE && task.originalCleanupState == null) {
+    LaunchedEffect(
+        task.clientUploadId,
+        task.contentUri,
+        task.state,
+        task.originalCleanupState,
+        presenceRefresh,
+    ) {
+        if (shouldCheckOriginalPresence(task.state, task.originalCleanupState)) {
             originalPresent = withContext(Dispatchers.IO) {
                 try {
                     val stream = context.contentResolver.openInputStream(android.net.Uri.parse(task.contentUri))

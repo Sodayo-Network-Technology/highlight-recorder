@@ -355,13 +355,27 @@ fun confirmOriginalLine(deleteChosen: Boolean): NoticeLine =
 enum class OriginalPresence { PRESENT, ABSENT, UNKNOWN }
 
 /**
- * D-120 #6：上传记录里 DONE 任务的原件状态行。
- * 清理结果（[UploadTaskEntity.originalCleanupState]）优先；历史/未落结果的行按实查结果。
- * 保留、已删除、删除失败、无法确认四种情况分别如实显示。
+ * D-121 2.2：DONE 任务是否需要用当前 URI 实查本机原件是否仍可读。
+ * 已确认删除（DELETED）的行无需再查；删除失败/无法确认保留清理时结论；
+ * 历史未落结果的行与「上传后已保留」的行随进入/回前台/清理完成刷新实查。
+ */
+fun shouldCheckOriginalPresence(state: String, cleanupState: String?): Boolean =
+    state == UploadTaskEntity.STATE_DONE &&
+        (cleanupState == null || cleanupState == UploadTaskEntity.ORIGINAL_CLEANUP_KEPT)
+
+/**
+ * D-121 2.2：上传记录里 DONE 任务的原件状态行。
+ * 清理历史用过去时（如「上传后已保留」），当前是否仍在本机只按实查结果；
+ * 实查无法确认时不写「已删除」，只有已确认删除才显示「原件：已删除」。
  */
 fun doneOriginalLine(cleanupState: String?, presence: OriginalPresence?): NoticeLine = when (cleanupState) {
     UploadTaskEntity.ORIGINAL_CLEANUP_DELETED -> NoticeLine("原件：已删除")
-    UploadTaskEntity.ORIGINAL_CLEANUP_KEPT -> NoticeLine("原件：在本机")
+    UploadTaskEntity.ORIGINAL_CLEANUP_KEPT -> when (presence) {
+        OriginalPresence.PRESENT -> NoticeLine("原件：在本机（上传后已保留）")
+        OriginalPresence.ABSENT -> NoticeLine("原件：已删除（上传后已保留）")
+        OriginalPresence.UNKNOWN -> NoticeLine("无法确认原件（上传后已保留）", warning = true)
+        null -> NoticeLine("原件：上传后已保留；正在核对本机文件…")
+    }
     UploadTaskEntity.ORIGINAL_CLEANUP_FAILED -> NoticeLine("原件删除失败", warning = true)
     UploadTaskEntity.ORIGINAL_CLEANUP_UNKNOWN -> NoticeLine("无法确认原件", warning = true)
     else -> when (presence) {

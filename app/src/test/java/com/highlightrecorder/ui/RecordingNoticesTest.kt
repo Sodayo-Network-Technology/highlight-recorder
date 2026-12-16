@@ -389,13 +389,12 @@ class RecordingNoticesTest {
         assertTrue(t.copy(deleteOriginalOnSuccess = true).willDeleteOriginal(true))
     }
 
-    // ---- D-120 #6：上传记录 DONE 行的原件状态文案（清理结果优先，历史行按实查）
+    // ---- D-120 #6 / D-121 2.2：上传记录 DONE 行的原件状态文案
+    // 清理历史用过去时；当前是否仍可用只按实查结果，已确认删除才显示「原件：已删除」
     @Test
     fun `done original line distinguishes deleted kept failed and unconfirmed`() {
         assertEquals("原件：已删除", doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_DELETED, null).text)
         assertFalse(doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_DELETED, null).warning)
-        assertEquals("原件：在本机", doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, null).text)
-        assertFalse(doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, null).warning)
         assertEquals("原件删除失败", doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_FAILED, null).text)
         assertTrue(doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_FAILED, null).warning)
         assertEquals("无法确认原件", doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_UNKNOWN, null).text)
@@ -407,6 +406,35 @@ class RecordingNoticesTest {
         assertEquals("原件：已删除", doneOriginalLine(null, OriginalPresence.ABSENT).text)
         assertEquals("无法确认原件", doneOriginalLine(null, OriginalPresence.UNKNOWN).text)
         assertTrue(doneOriginalLine(null, OriginalPresence.UNKNOWN).warning)
+    }
+
+    @Test
+    fun `kept cleanup history is past tense and current presence is verified separately`() {
+        // 清理时的历史决定用过去时，不直接断言现在仍在
+        assertEquals("原件：上传后已保留；正在核对本机文件…", doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, null).text)
+        // 当前仍可读才显示在本机
+        assertEquals("原件：在本机（上传后已保留）", doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, OriginalPresence.PRESENT).text)
+        assertFalse(doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, OriginalPresence.PRESENT).warning)
+        // 实查确认已不在本机才显示已删除
+        assertEquals("原件：已删除（上传后已保留）", doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, OriginalPresence.ABSENT).text)
+        assertFalse(doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, OriginalPresence.ABSENT).warning)
+        // 无法确认时不写已删除
+        val unknown = doneOriginalLine(UploadTaskEntity.ORIGINAL_CLEANUP_KEPT, OriginalPresence.UNKNOWN)
+        assertEquals("无法确认原件（上传后已保留）", unknown.text)
+        assertTrue(unknown.warning)
+        assertFalse(unknown.text.contains("已删除"))
+    }
+
+    @Test
+    fun `current presence is rechecked for done rows without a confirmed deletion`() {
+        // 未落清理结果的历史行与 KEPT 行都必须实查当前文件；已确认删除的行无需再查
+        assertTrue(shouldCheckOriginalPresence(UploadTaskEntity.STATE_DONE, null))
+        assertTrue(shouldCheckOriginalPresence(UploadTaskEntity.STATE_DONE, UploadTaskEntity.ORIGINAL_CLEANUP_KEPT))
+        assertFalse(shouldCheckOriginalPresence(UploadTaskEntity.STATE_DONE, UploadTaskEntity.ORIGINAL_CLEANUP_DELETED))
+        assertFalse(shouldCheckOriginalPresence(UploadTaskEntity.STATE_DONE, UploadTaskEntity.ORIGINAL_CLEANUP_FAILED))
+        assertFalse(shouldCheckOriginalPresence(UploadTaskEntity.STATE_DONE, UploadTaskEntity.ORIGINAL_CLEANUP_UNKNOWN))
+        assertFalse(shouldCheckOriginalPresence(UploadTaskEntity.STATE_QUEUED, null))
+        assertFalse(shouldCheckOriginalPresence(UploadTaskEntity.STATE_UPLOADING, UploadTaskEntity.ORIGINAL_CLEANUP_KEPT))
     }
 
     @Test
